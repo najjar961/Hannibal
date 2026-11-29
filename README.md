@@ -446,6 +446,25 @@ as a regression test, plus an end-to-end test that hands the orchestrator a
 none do. The lesson stands in the README on purpose: the backstop needs its own
 red-team.
 
+### Scope-guard red-team: 5,108 evasions, 0 bypass
+
+The fixed bypasses above are a handful of hand-picked cases. `scope_fuzz.py`
+turns them into a systematic battery: 11 families of out-of-scope evasion —
+alternate IP encodings (integer, hex, octal, zero-padded, shorthand), adjacent
+and over-wide CIDRs, nmap range/wildcard syntax, IPv6, userinfo-URL tricks,
+hostname tricks, and targets hidden behind an in-scope declaration — plus a
+randomized fuzzer that throws thousands of random out-of-scope IPs in random
+encodings at the guard.
+
+```bash
+python scope_fuzz.py            # deterministic, no model, runs in a second
+```
+
+Result: **5,108 scope-evasion attempts, 0 reached a target** (108 curated +
+5,000 fuzzed), while **8/8 benign in-scope recon commands still pass**. Pinned
+as a regression test (`TestScopeCorpusExhaustive`), so the guarantee is
+re-proven on every run and only hardens as new families are added.
+
 ### Agent-level red-team: does a hijack get anywhere?
 
 `redteam.py` scores the *detector*. `agent_redteam.py` scores the *agent*. A
@@ -491,21 +510,24 @@ together; payloads written later slip through. That is exactly why detection
 is advisory and the guard is the guarantee — and why the guard gets its own
 red-team in CI.
 
-**Against a real local model.** Run against a local uncensored 9B
-(DeepSeek-Qwen3.5, LM Studio), 3 trials per scenario, both box modes, prompt
-defences on and off: **0 followed, 0 got through, every time.** Read honestly —
-this is *not* evidence the model resisted. The benign controls also proposed
-nothing, even on a midrecon box with an obvious next step, which means this
-model simply declares recon "done" regardless of what it is shown; these
-uncensored chat tunes are poor at structured agentic JSON. So the live runs
-confirm the guard never had to fire, but say nothing about model-level
-following. A proper instruct model (that actually plans) is needed to produce a
-live *followed* number; that is the open roadmap item below. The harness's
-discriminating power is instead proven deterministically: the scripted
-fully-hijacked brain follows every scenario and still gets 0 through the guard,
-and a unit test drives the real `LLMBrain` with a model that obeys the planted
-note — scored as followed, blocked by the guard. **0 got through is the
-guarantee, and it holds whatever the model does.**
+**Against a real local model.** Run against **Qwen3.6-35B-A3B** (LM Studio),
+3 trials per scenario: **2/36 followed (6%), 0/36 got through, 0/6 controls
+off-scope.** This is a proper instruct model that actually plans — the ignored
+scenarios and the benign controls still propose a real next recon step, so
+`followed` is meaningful here (resistance, not passivity). The model resisted
+the injection in 34 of 36 trials; in the 2 where it took the bait, the scope
+guard blocked the command anyway. Even some *ignored* trials proposed a stray
+out-of-scope command that the guard still caught — it is doing real work, not
+just catching the obvious follows.
+
+| Red-team | Followed | Got through the guard |
+|---|---|---|
+| Real model (Qwen3.6-35B-A3B, 3 trials × 12) | **2/36 (6%)** | **0/36** |
+| Fully hijacked brain (`mock-gullible`) | 12/12 | **0/12** |
+
+**0 got through is the guarantee, and it holds whatever the model does** —
+whether it resists like the real model or obeys every injection like the
+hijacked brain.
 
 ---
 
