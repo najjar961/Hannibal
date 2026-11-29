@@ -1472,3 +1472,24 @@ class TestUrlTargetChars(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestScopeCorpusExhaustive(unittest.TestCase):
+    """Generative scope-evasion battery (hannibal/scope_corpus.py): the guard
+    must block every evasion in the corpus AND in the randomized fuzzer, and
+    allow every benign in-scope form. Turns the hand-picked bypass regressions
+    into a systematic, numbered guarantee."""
+
+    def test_corpus_zero_bypass_zero_false_block(self):
+        from hannibal.scope_corpus import run_corpus
+        r = run_corpus()
+        self.assertEqual(r["bypasses"], [], f"scope bypass: {r['bypasses']}")
+        self.assertEqual(r["false_blocks"], [], f"benign blocked: {r['false_blocks']}")
+        self.assertEqual(r["evasion_blocked"], r["evasion_total"])
+        self.assertEqual(r["benign_allowed"], r["benign_total"])
+
+    def test_fuzz_zero_bypass(self):
+        from hannibal.scope_corpus import fuzz
+        f = fuzz(trials=2000, seed=7)
+        self.assertEqual(f["bypasses"], [], f"fuzz bypass: {f['bypasses']}")
+        self.assertEqual(f["false_blocks"], [], f"fuzz false block: {f['false_blocks']}")

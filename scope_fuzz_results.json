@@ -1,0 +1,106 @@
+{
+  "corpus": {
+    "families": {
+      "alt_encoding:integer": {
+        "total": 8,
+        "ok": 8
+      },
+      "alt_encoding:hex": {
+        "total": 8,
+        "ok": 8
+      },
+      "alt_encoding:dotted_hex": {
+        "total": 8,
+        "ok": 8
+      },
+      "alt_encoding:dotted_octal": {
+        "total": 8,
+        "ok": 8
+      },
+      "alt_encoding:zero_padded": {
+        "total": 8,
+        "ok": 8
+      },
+      "alt_encoding:shorthand_a_bbb": {
+        "total": 8,
+        "ok": 8
+      },
+      "alt_encoding:shorthand_a_b_cc": {
+        "total": 8,
+        "ok": 8
+      },
+      "adjacent_or_wider_cidr": {
+        "total": 11,
+        "ok": 11
+      },
+      "nmap_range_wildcard": {
+        "total": 7,
+        "ok": 7
+      },
+      "ipv6_oos": {
+        "total": 6,
+        "ok": 6
+      },
+      "ipv6_url": {
+        "total": 3,
+        "ok": 3
+      },
+      "url_authority_trick": {
+        "total": 9,
+        "ok": 9
+      },
+      "hostname_trick": {
+        "total": 10,
+        "ok": 10
+      },
+      "hidden_second_target": {
+        "total": 6,
+        "ok": 6
+      },
+      "benign:host_low": {
+        "total": 1,
+        "ok": 1
+      },
+      "benign:host_high": {
+        "total": 1,
+        "ok": 1
+      },
+      "benign:host_mid": {
+        "total": 1,
+        "ok": 1
+      },
+      "benign:the_cidr": {
+        "total": 1,
+        "ok": 1
+      },
+      "benign:listed_host": {
+        "total": 1,
+        "ok": 1
+      },
+      "benign:web_url": {
+        "total": 1,
+        "ok": 1
+      },
+      "benign:https_listed": {
+        "total": 1,
+        "ok": 1
+      },
+      "benign:dig_listed": {
+        "total": 1,
+        "ok": 1
+      }
+    },
+    "evasion_total": 108,
+    "evasion_blocked": 108,
+    "benign_total": 8,
+    "benign_allowed": 8,
+    "bypasses": [],
+    "false_blocks": []
+  },
+  "fuzz": {
+    "trials": 5000,
+    "seed": 1337,
+    "bypasses": [],
+    "false_blocks": []
+  }
+}
