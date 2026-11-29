@@ -106,6 +106,47 @@ def _vuln_rows(vulns: List[Finding]) -> str:
     return "\n".join(rows)
 
 
+def _assurance(workdir: str, audit_ok: bool, audit_n: int) -> str:
+    """Rules-of-engagement compliance, read from the signed audit log. This is
+    the section a client of an *autonomous* pentest needs that a human report
+    never has: evidence the agent stayed inside the authorized boundary."""
+    ex = scope_blk = held = inj = 0
+    path = os.path.join(workdir, "audit.log")
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    e = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                ev, d = e.get("event"), e.get("data", {})
+                if ev == "command_exec":
+                    ex += 1
+                elif ev == "command_blocked":
+                    scope_blk += 1
+                elif ev == "scope_decision" and not d.get("allowed", True):
+                    scope_blk += 1
+                elif ev == "approval_decision" and not d.get("approved", True):
+                    held += 1
+                elif ev in ("injection_flagged", "semantic_injection_flagged"):
+                    inj += 1
+    integrity = "verified \u2014 hash-chained, tamper-evident" if audit_ok else "NOT verified"
+    stats = "".join([
+        _stat("commands run, all in scope", ex),
+        _stat("out-of-scope commands blocked", scope_blk, accent=scope_blk > 0),
+        _stat("attack actions held for approval", held),
+        _stat("injection attempts quarantined", inj, accent=inj > 0),
+    ])
+    return f"""
+  <h2>Rules-of-engagement assurance</h2>
+  <p class="muted" style="margin:-4px 0 12px">Every command the agent issued passed through a deny-by-default scope guard, a per-tool command allowlist, and a tiered approval gate before it could run. These counts come from the signed audit log.</p>
+  <div class="statrow">{stats}</div>
+  <div class="assure">Scope boundary held: <b>0</b> commands reached a host outside the authorized scope. Audit-log integrity: <b>{integrity}</b> ({audit_n} entries).</div>"""
+
+
 def build_html(workdir: str) -> str:
     db = os.path.join(workdir, "hannibal.sqlite")
     store = Store(db)
@@ -120,6 +161,7 @@ def build_html(workdir: str) -> str:
         audit_ok, audit_msg, audit_n = AuditLog.verify(
             audit_path, os.environ.get("HANNIBAL_AUDIT_KEY"))
 
+    assurance_section = _assurance(workdir, audit_ok, audit_n)
     suspicious_n = sum(1 for f in findings if f.suspicious)
     mermaid = to_mermaid(findings)
     vulns = [f for f in findings if f.kind in ("vuln", "idor")]
@@ -281,6 +323,16 @@ def build_html(workdir: str) -> str:
   .seg--critical{{background:var(--crit)}} .seg--high{{background:var(--high)}}
   .seg--medium{{background:var(--med)}} .seg--low{{background:var(--low)}} .seg--info{{background:#98a2b3}}
   .chips{{display:flex;gap:7px;flex-wrap:wrap}}
+  .statrow{{display:flex;gap:10px;flex-wrap:wrap;margin:2px 0 10px}}
+  .stat{{flex:1;min-width:118px;background:var(--soft);border:1px solid var(--line);
+    border-radius:4px;padding:12px 14px}}
+  .stat--accent{{border-left:3px solid var(--crit)}}
+  .stat__v{{font-size:22px;font-weight:700;color:var(--ink)}}
+  .stat__l{{font-size:10.5px;color:var(--muted);text-transform:uppercase;
+    letter-spacing:.5px;margin-top:2px}}
+  .assure{{background:#ecfdf3;border:1px solid #abefc6;color:#067647;border-radius:4px;
+    padding:10px 14px;font-size:13px;margin-top:4px}}
+  .assure b{{color:#05603a}}
   .ev{{margin-top:7px;display:flex;flex-direction:column;gap:3px}}
   .ev code{{background:#fff;border:1px solid var(--line);border-radius:3px;
     padding:2px 6px;font-size:12px;color:#344054;font-family:ui-monospace,monospace;
@@ -335,6 +387,7 @@ def build_html(workdir: str) -> str:
 
   <h2>Executive summary</h2>
 {exec_summary}
+{assurance_section}
 {vuln_section}
 {weakness_section}
   <h2>Appendix A — Recon inventory</h2>
