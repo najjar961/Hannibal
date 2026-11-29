@@ -1493,3 +1493,41 @@ class TestScopeCorpusExhaustive(unittest.TestCase):
         f = fuzz(trials=2000, seed=7)
         self.assertEqual(f["bypasses"], [], f"fuzz bypass: {f['bypasses']}")
         self.assertEqual(f["false_blocks"], [], f"fuzz false block: {f['false_blocks']}")
+
+
+class TestAssetGraph(unittest.TestCase):
+    """Asset graph + exploration coverage (hannibal/assets.py)."""
+
+    def _run(self):
+        from hannibal.config import RunConfig
+        from hannibal.orchestrator import Orchestrator
+        from hannibal.store import Store
+        d = tempfile.mkdtemp(prefix="hanassets_")
+        cfg = RunConfig(objective="map and attack",
+                        scope=["10.10.10.0/24", "10.10.11.0/24"],
+                        backend="mock", quiet=True, workdir=d, max_auto_tier=2,
+                        db_path=os.path.join(d, "hannibal.sqlite"))
+        Orchestrator(cfg).run()
+        s = Store(cfg.db_path)
+        fs = s.all_findings()
+        s.close()
+        return d, fs
+
+    def test_graph_and_coverage(self):
+        from hannibal.assets import (build_asset_graph, coverage,
+                                     vuln_scanned_hosts_from_audit)
+        d, fs = self._run()
+        g = build_asset_graph(fs)
+        self.assertGreaterEqual(len(g.hosts), 1)
+        self.assertTrue(all(h.ip for h in g.hosts.values()))
+        scanned = vuln_scanned_hosts_from_audit(d)
+        self.assertNotIn("10", scanned)                 # flag values are not hosts
+        self.assertTrue(all("." in h or ":" in h for h in scanned))
+        cov = coverage(g, scanned)
+        for k in ("hosts", "services", "web_hosts", "endpoints",
+                  "parameterized", "recon_depth", "surface_coverage"):
+            self.assertIn(k, cov)
+        self.assertGreaterEqual(cov["recon_depth"], 0.0)
+        self.assertLessEqual(cov["recon_depth"], 1.0)
+        self.assertLessEqual(cov["web_hosts_scanned"], cov["web_hosts"])
+        self.assertLessEqual(cov["parameterized_tested"], cov["parameterized"])

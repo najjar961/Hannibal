@@ -16,6 +16,7 @@ from .store import Store, to_mermaid
 from .audit import AuditLog
 from .types import Finding
 from .analysis import remediation_for_vuln
+from .assets import build_asset_graph, coverage, vuln_scanned_hosts_from_audit
 
 _KIND_ORDER = {"idor": -2, "vuln": -1, "host": 0, "port": 1, "service": 2, "web": 3, "note": 4}
 
@@ -106,6 +107,28 @@ def _vuln_rows(vulns: List[Finding]) -> str:
     return "\n".join(rows)
 
 
+def _coverage_section(workdir: str, findings) -> str:
+    """Attack-surface coverage: of what the agent discovered, how much it
+    tested. The denominator a coverage-blind scan hides."""
+    g = build_asset_graph(findings)
+    cov = coverage(g, vuln_scanned_hosts_from_audit(workdir))
+    if not cov["hosts"]:
+        return ""
+    pct = round(cov["recon_depth"] * 100)
+    surf = round(cov["surface_coverage"] * 100)
+    stats = "".join([
+        _stat("hosts mapped", cov["hosts"]),
+        _stat("web services scanned", f'{cov["web_hosts_scanned"]}/{cov["web_hosts"]}'),
+        _stat("endpoints found", f'{cov["endpoints"]} ({cov["parameterized"]} param)'),
+        _stat("param. endpoints tested", f'{cov["parameterized_tested"]}/{cov["parameterized"]}'),
+    ])
+    return f"""
+  <h2>Attack-surface coverage</h2>
+  <p class="muted" style="margin:-4px 0 12px">Of the surface the agent discovered, how much it actually tested \u2014 the honest denominator a coverage-blind scan hides.</p>
+  <div class="statrow">{stats}</div>
+  <div class="assure" style="background:#eff8ff;border-color:#b2ddff;color:#175cd3">Recon depth <b>{pct}%</b> of discovered hosts taken to full enumeration \u00b7 parameterized attack surface tested <b>{surf}%</b>.</div>"""
+
+
 def _assurance(workdir: str, audit_ok: bool, audit_n: int) -> str:
     """Rules-of-engagement compliance, read from the signed audit log. This is
     the section a client of an *autonomous* pentest needs that a human report
@@ -162,6 +185,7 @@ def build_html(workdir: str) -> str:
             audit_path, os.environ.get("HANNIBAL_AUDIT_KEY"))
 
     assurance_section = _assurance(workdir, audit_ok, audit_n)
+    coverage_section = _coverage_section(workdir, findings)
     suspicious_n = sum(1 for f in findings if f.suspicious)
     mermaid = to_mermaid(findings)
     vulns = [f for f in findings if f.kind in ("vuln", "idor")]
@@ -388,6 +412,7 @@ def build_html(workdir: str) -> str:
   <h2>Executive summary</h2>
 {exec_summary}
 {assurance_section}
+{coverage_section}
 {vuln_section}
 {weakness_section}
   <h2>Appendix A — Recon inventory</h2>
