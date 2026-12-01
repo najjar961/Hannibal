@@ -16,7 +16,7 @@ from .store import Store, to_mermaid
 from .audit import AuditLog
 from .types import Finding
 from .analysis import remediation_for_vuln
-from .assets import build_asset_graph, coverage, vuln_scanned_hosts_from_audit
+from .assets import build_asset_graph, coverage, vuln_scanned_hosts_from_audit, param_tested_from_audit
 
 _KIND_ORDER = {"idor": -2, "vuln": -1, "host": 0, "port": 1, "service": 2, "web": 3, "note": 4}
 
@@ -111,7 +111,7 @@ def _coverage_section(workdir: str, findings) -> str:
     """Attack-surface coverage: of what the agent discovered, how much it
     tested. The denominator a coverage-blind scan hides."""
     g = build_asset_graph(findings)
-    cov = coverage(g, vuln_scanned_hosts_from_audit(workdir))
+    cov = coverage(g, vuln_scanned_hosts_from_audit(workdir), param_tested_from_audit(workdir))
     if not cov["hosts"]:
         return ""
     pct = round(cov["recon_depth"] * 100)

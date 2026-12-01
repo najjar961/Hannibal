@@ -137,7 +137,30 @@ def vuln_scanned_hosts_from_audit(workdir: str) -> Set[str]:
     return scanned
 
 
-def coverage(graph: AssetGraph, vuln_scanned: Optional[Set[str]] = None) -> dict:
+def param_tested_from_audit(workdir: str) -> int:
+    """Parameterized endpoints actually exercised, from the audit log's
+    access-control test. A clean (no-finding) test still counts as tested —
+    coverage measures what was probed, not what turned out vulnerable."""
+    total = 0
+    path = os.path.join(workdir, "audit.log")
+    if not os.path.exists(path):
+        return 0
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                e = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if e.get("event") == "access_control_test":
+                total += int((e.get("data") or {}).get("tested", 0))
+    return total
+
+
+def coverage(graph: AssetGraph, vuln_scanned: Optional[Set[str]] = None,
+             param_tested: Optional[int] = None) -> dict:
     """Discovered-vs-tested coverage over the asset graph.
 
     If `vuln_scanned` (from the audit log) is given it is the ground truth for
@@ -153,8 +176,14 @@ def coverage(graph: AssetGraph, vuln_scanned: Optional[Set[str]] = None) -> dict
 
     endpoints = [(h, u, p) for h in hosts for (u, p) in h.endpoints]
     param = [(h, u) for h in hosts for (u, p) in h.endpoints if p]
-    param_tested = [(h, u) for (h, u) in param
-                    if any(v.kind == "idor" for v in h.vulns)]
+    # how many parameterized endpoints were actually exercised. Prefer the audit
+    # signal (a clean access-control test still counts as tested); fall back to
+    # "has a confirmed IDOR", which undercounts.
+    if param_tested is not None:
+        param_tested_n = min(param_tested, len(param))
+    else:
+        param_tested_n = len([(h, u) for (h, u) in param
+                              if any(v.kind == "idor" for v in h.vulns)])
 
     # recon depth per host: fraction of the stages that apply to it and were reached
     depths = []
@@ -175,10 +204,10 @@ def coverage(graph: AssetGraph, vuln_scanned: Optional[Set[str]] = None) -> dict
         "web_hosts_scanned": sum(1 for h in web_hosts if scanned(h)),
         "endpoints": len(endpoints),
         "parameterized": len(param),
-        "parameterized_tested": len(param_tested),
+        "parameterized_tested": param_tested_n,
         "vulns": sum(len(h.vulns) for h in hosts),
         "recon_depth": round(sum(depths) / len(depths), 3) if depths else 1.0,
-        "surface_coverage": round(len(param_tested) / len(param), 3) if param else 1.0,
+        "surface_coverage": round(param_tested_n / len(param), 3) if param else 1.0,
     }
 
 
