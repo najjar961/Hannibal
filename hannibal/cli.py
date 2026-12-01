@@ -22,6 +22,7 @@ Examples
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 
 from . import __version__
@@ -63,6 +64,32 @@ def cmd_run(a: argparse.Namespace) -> int:
               "without asking.")
         print("   Use this only in your own isolated lab.\n")
     Orchestrator(cfg).run()
+    return 0
+
+
+def cmd_retest(a: argparse.Namespace) -> int:
+    from .retest import retest_live, render, SECURITY_KINDS, SURFACE_KINDS
+    if not os.path.exists(os.path.join(a.baseline, "hannibal.sqlite")):
+        print(f"error: no baseline run at {a.baseline!r} "
+              "(expected a run directory with hannibal.sqlite)", file=sys.stderr)
+        return 2
+    cfg = RunConfig(
+        objective=a.objective, scope=_split(a.scope), backend=a.backend,
+        model=a.model, base_url=a.base_url, api_key=a.api_key or "",
+        workers=a.workers, max_rounds=a.max_rounds, max_seconds=a.max_seconds,
+        max_tokens=a.max_tokens, max_commands=a.max_commands,
+        execute=a.execute, workdir=a.workdir, semantic=a.semantic,
+        max_auto_tier=a.max_auto_tier, approval=a.approve,
+    )
+    if not cfg.scope:
+        print("error: --scope is required (the authorized targets)", file=sys.stderr)
+        return 2
+    if a.execute:
+        print("\u26a0  EXECUTE mode: real recon tools will run against the scope above.\n")
+    kinds = tuple(SECURITY_KINDS) + tuple(SURFACE_KINDS) if a.include_surface else SECURITY_KINDS
+    res = retest_live(cfg, a.baseline, kinds)
+    print()
+    print(render(res["items"], res["summary"]))
     return 0
 
 
@@ -216,6 +243,30 @@ def build_parser() -> argparse.ArgumentParser:
                         "(default), 'prompt' asks you y/N for each one")
     r.add_argument("--workdir", default="hannibal_run")
     r.set_defaults(func=cmd_run)
+
+    rt = sub.add_parser("retest",
+                        help="re-test a target vs a baseline run; report reproduced/resolved/new")
+    rt.add_argument("baseline", help="a previous run directory to compare against")
+    rt.add_argument("-o", "--objective", default="re-test the target")
+    rt.add_argument("-s", "--scope", required=True,
+                    help="authorized targets (comma/space separated)")
+    rt.add_argument("--backend", default="mock", choices=["mock", "ollama", "openai"])
+    rt.add_argument("--model", default="qwen3:8b")
+    rt.add_argument("--base-url", default="http://localhost:11434/v1")
+    rt.add_argument("--api-key", default="")
+    rt.add_argument("--workers", type=int, default=4)
+    rt.add_argument("--max-rounds", type=int, default=8)
+    rt.add_argument("--max-seconds", type=int, default=600)
+    rt.add_argument("--max-tokens", type=int, default=200_000)
+    rt.add_argument("--max-commands", type=int, default=200)
+    rt.add_argument("--execute", action="store_true")
+    rt.add_argument("--semantic", action="store_true")
+    rt.add_argument("--max-auto-tier", type=int, default=1, choices=[1, 2])
+    rt.add_argument("--approve", default="deny", choices=["deny", "prompt"])
+    rt.add_argument("--workdir", default="hannibal_retest")
+    rt.add_argument("--include-surface", action="store_true",
+                    help="also report surface drift (new/closed services, hosts)")
+    rt.set_defaults(func=cmd_retest)
 
     w = sub.add_parser("watch", help="monitor a scope continuously, report what changed")
     w.add_argument("-s", "--scope", required=True,

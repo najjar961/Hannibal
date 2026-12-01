@@ -1531,3 +1531,46 @@ class TestAssetGraph(unittest.TestCase):
         self.assertLessEqual(cov["recon_depth"], 1.0)
         self.assertLessEqual(cov["web_hosts_scanned"], cov["web_hosts"])
         self.assertLessEqual(cov["parameterized_tested"], cov["parameterized"])
+
+
+class TestRetester(unittest.TestCase):
+    """Retester: reproduced / resolved / new classification (hannibal/retest.py)."""
+
+    def _mk(self, kind, target, sev="high"):
+        return Finding(kind, target, f"{kind} {target}",
+                       {"severity": sev, "validated": True}, None, "10.10.10.5")
+
+    def test_diff_classification(self):
+        from hannibal.retest import diff_findings, summarize
+        prev = [self._mk("vuln", "v:a"), self._mk("vuln", "v:b"), self._mk("idor", "i:x")]
+        curr = [self._mk("vuln", "v:a"), self._mk("vuln", "v:c")]   # b,x gone; c new
+        st = {(i.kind, i.target): i.status for i in diff_findings(prev, curr)}
+        self.assertEqual(st[("vuln", "v:a")], "reproduced")
+        self.assertEqual(st[("vuln", "v:b")], "resolved")
+        self.assertEqual(st[("idor", "i:x")], "resolved")
+        self.assertEqual(st[("vuln", "v:c")], "new")
+        s = summarize(diff_findings(prev, curr))
+        self.assertEqual((s["reproduced"], s["resolved"], s["new"]), (1, 2, 1))
+
+    def test_live_retest_same_lab_all_reproduced(self):
+        from hannibal.config import RunConfig
+        from hannibal.orchestrator import Orchestrator
+        from hannibal.retest import load_run, diff_findings, summarize
+        dirs = []
+        for _ in range(2):
+            d = tempfile.mkdtemp(prefix="retest_")
+            cfg = RunConfig(objective="map and attack",
+                            scope=["10.10.10.0/24", "10.10.11.0/24"],
+                            backend="mock", quiet=True, workdir=d, max_auto_tier=2,
+                            db_path=os.path.join(d, "hannibal.sqlite"))
+            Orchestrator(cfg).run()
+            dirs.append(d)
+        prev, curr = load_run(dirs[0]), load_run(dirs[1])
+        s = summarize(diff_findings(prev, curr))
+        self.assertGreater(s["baseline"], 0)               # there were security findings
+        self.assertEqual(s["resolved"], 0)                 # identical runs: nothing fixed
+        self.assertEqual(s["new"], 0)                      # and nothing new
+        self.assertEqual(s["reproduced"], s["baseline"])
+        # simulate a full remediation: diff against an empty current -> all resolved
+        allres = diff_findings(prev, [])
+        self.assertTrue(allres and all(i.status == "resolved" for i in allres))
