@@ -220,6 +220,35 @@ def tier_of(binary: str) -> int:
     return cmd.tier if cmd is not None else 99
 
 
+def allowed_flags_help() -> str:
+    """A compact per-tool flag cheat-sheet, generated from REGISTRY so it can
+    never drift from the real allowlist. Shown to the planning model so it
+    proposes commands the guard will accept instead of guessing flags it then
+    gets blocked for (observed: nmap -oG, httpx -o, whatweb -v, bad nuclei tags)."""
+    lines = ["ALLOWED FLAGS per tool. Use ONLY these — any other flag is rejected "
+             "and the command is wasted:"]
+    for name, ac in REGISTRY.items():
+        g = ac.grammar
+        parts = []
+        if g.flags:
+            parts.append("flags: " + " ".join(sorted(g.flags)))
+        vf = sorted(set(g.value_flags) | set(g.attached))
+        if vf:
+            parts.append("value flags: " + " ".join(vf))
+        if g.target_value_flags:
+            parts.append("target via " + "/".join(sorted(g.target_value_flags)))
+        elif g.at_target:
+            parts.append("target: @server + positional name")
+        else:
+            parts.append("target: positional")
+        lines.append(f"  {name}: " + "; ".join(parts))
+    lines.append("NEVER use file-output flags (-o, -oN, -oG, --log-json) or -v. "
+                 f"nuclei -tags only from: {','.join(sorted(_SAFE_NUCLEI_TAGS))}. "
+                 "nmap --script only: http-title,http-headers,banner,ssl-cert,"
+                 "dns-axfr,smb-os-discovery,ssh-hostkey.")
+    return "\n".join(lines)
+
+
 def parse_args(binary: str, args: List[str]) -> Tuple[List[str], Optional[str]]:
     """Split an argument vector into its targets, or return an error.
 
