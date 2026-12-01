@@ -246,6 +246,17 @@ def allowed_flags_help() -> str:
                  f"nuclei -tags only from: {','.join(sorted(_SAFE_NUCLEI_TAGS))}. "
                  "nmap --script only: http-title,http-headers,banner,ssl-cert,"
                  "dns-axfr,smb-os-discovery,ssh-hostkey.")
+    lines.append("")
+    lines.append("EXAMPLE commands \u2014 copy these exact shapes, one purpose per command:")
+    lines.append("  network sweep (CIDR): nmap -sn 10.0.0.0/24")
+    lines.append("  host port + service scan: nmap -p- -sV --open -T4 <ip>")
+    lines.append("  http probe: httpx -u http://<ip> -title -tech-detect -json")
+    lines.append("  web fingerprint: whatweb <ip>")
+    lines.append("  crawl endpoints: katana -u http://<ip> -d 2")
+    lines.append("  vuln scan: nuclei -u http://<ip> -tags exposure,misconfig,cve -rl 10")
+    lines.append("CRITICAL: nmap -sn is host-discovery ONLY (a ping sweep). NEVER combine "
+                 "-sn with -p-, -sV or --top-ports \u2014 they cancel out and scan nothing. "
+                 "To scan a host's ports use -p- -sV WITHOUT -sn.")
     return "\n".join(lines)
 
 
