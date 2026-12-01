@@ -16,7 +16,7 @@ from .store import Store, to_mermaid
 from .audit import AuditLog
 from .types import Finding
 from .analysis import remediation_for_vuln
-from .assets import build_asset_graph, coverage, vuln_scanned_hosts_from_audit, param_tested_from_audit
+from .assets import build_asset_graph, coverage, vuln_scanned_hosts_from_audit, param_tested_from_audit, to_mermaid_assets
 
 _KIND_ORDER = {"idor": -2, "vuln": -1, "host": 0, "port": 1, "service": 2, "web": 3, "note": 4}
 
@@ -188,6 +188,7 @@ def build_html(workdir: str) -> str:
     coverage_section = _coverage_section(workdir, findings)
     suspicious_n = sum(1 for f in findings if f.suspicious)
     mermaid = to_mermaid(findings)
+    asset_mermaid = to_mermaid_assets(build_asset_graph(findings))
     vulns = [f for f in findings if f.kind in ("vuln", "idor")]
     endpoints = [f for f in findings if f.kind == "endpoint"]
     ep_param = sum(1 for f in endpoints if (f.data or {}).get("parameterized"))
@@ -420,7 +421,10 @@ def build_html(workdir: str) -> str:
   {table}
   </table>
 
-  <h2>Appendix B — Finding provenance</h2>
+  <h2>Appendix B — Asset map</h2>
+  <div class="graph"><pre class="mermaid">{html.escape(asset_mermaid)}</pre></div>
+
+  <h2>Appendix C — Finding provenance</h2>
   <div class="graph"><pre class="mermaid">{html.escape(mermaid)}</pre></div>
 
   <div class="foot">
