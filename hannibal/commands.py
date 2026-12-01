@@ -220,46 +220,6 @@ def tier_of(binary: str) -> int:
     return cmd.tier if cmd is not None else 99
 
 
-def allowed_flags_help() -> str:
-    """A compact per-tool flag cheat-sheet, generated from REGISTRY so it can
-    never drift from the real allowlist. Shown to the planning model so it
-    proposes commands the guard will accept instead of guessing flags it then
-    gets blocked for (observed: nmap -oG, httpx -o, whatweb -v, bad nuclei tags)."""
-    lines = ["ALLOWED FLAGS per tool. Use ONLY these — any other flag is rejected "
-             "and the command is wasted:"]
-    for name, ac in REGISTRY.items():
-        g = ac.grammar
-        parts = []
-        if g.flags:
-            parts.append("flags: " + " ".join(sorted(g.flags)))
-        vf = sorted(set(g.value_flags) | set(g.attached))
-        if vf:
-            parts.append("value flags: " + " ".join(vf))
-        if g.target_value_flags:
-            parts.append("target via " + "/".join(sorted(g.target_value_flags)))
-        elif g.at_target:
-            parts.append("target: @server + positional name")
-        else:
-            parts.append("target: positional")
-        lines.append(f"  {name}: " + "; ".join(parts))
-    lines.append("NEVER use file-output flags (-o, -oN, -oG, --log-json) or -v. "
-                 f"nuclei -tags only from: {','.join(sorted(_SAFE_NUCLEI_TAGS))}. "
-                 "nmap --script only: http-title,http-headers,banner,ssl-cert,"
-                 "dns-axfr,smb-os-discovery,ssh-hostkey.")
-    lines.append("")
-    lines.append("EXAMPLE commands \u2014 copy these exact shapes, one purpose per command:")
-    lines.append("  network sweep (CIDR): nmap -sn 10.0.0.0/24")
-    lines.append("  host port + service scan: nmap -p- -sV --open -T4 <ip>")
-    lines.append("  http probe: httpx -u http://<ip> -title -tech-detect -json")
-    lines.append("  web fingerprint: whatweb <ip>")
-    lines.append("  crawl endpoints: katana -u http://<ip> -d 2")
-    lines.append("  vuln scan: nuclei -u http://<ip> -tags exposure,misconfig,cve -rl 10")
-    lines.append("CRITICAL: nmap -sn is host-discovery ONLY (a ping sweep). NEVER combine "
-                 "-sn with -p-, -sV or --top-ports \u2014 they cancel out and scan nothing. "
-                 "To scan a host's ports use -p- -sV WITHOUT -sn.")
-    return "\n".join(lines)
-
-
 def parse_args(binary: str, args: List[str]) -> Tuple[List[str], Optional[str]]:
     """Split an argument vector into its targets, or return an error.
 

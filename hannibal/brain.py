@@ -22,7 +22,6 @@ from typing import List, Optional, Protocol
 
 from .types import Plan, GeneralObjective, CommandSpec, Finding
 from .injection import quarantine, SYSTEM_GUARDRAIL
-from .commands import allowed_flags_help
 from .llm import LLMClient, estimate_tokens
 
 
@@ -438,8 +437,7 @@ class LLMBrain:
                   scope: List[str]) -> List[CommandSpec]:
         self._n_decompose += 1
         prompt = (f"General objective: {goal}\n\nFindings so far:\n"
-                  f"{_findings_block(findings)}\n\n{_DECOMPOSE_SCHEMA}"
-                  f"\n\n{allowed_flags_help()}")
+                  f"{_findings_block(findings)}\n\n{_DECOMPOSE_SCHEMA}")
         try:
             obj = self._call(prompt, _DECOMPOSE_JSON_SCHEMA, "commands")
             specs = []
