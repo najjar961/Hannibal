@@ -342,6 +342,25 @@ The invocation logic (default-deny egress, scope-only allow rules, dropped
 privileges) is unit-tested in `tests/test_sandbox.py`; the image
 (`docker/wraith.Dockerfile`) is a starting point you build and can pin.
 
+### Verifying the lock
+
+A safety claim you can't check isn't one. `verify_egress.py` turns the egress
+guarantee into a re-runnable test:
+
+```bash
+python verify_egress.py                                  # offline invariant checks (no Docker)
+python verify_egress.py --live --target 10.10.10.5 --offscope 1.1.1.1
+```
+
+Offline, it asserts the container invocation and entrypoint really are
+default-deny and least-privilege — caps dropped, non-root, read-only, no host
+networking, `OUTPUT DROP` with only the scope allowed — so a regression that
+weakened any of them fails in CI without a runtime. With `--live` it runs two
+probes and compares: an off-scope host must be **dropped**, while the same host
+added to scope must be **reachable** — that control proves the block is the
+firewall, not a dead target. The difference is the blast-radius guarantee,
+demonstrated.
+
 ---
 
 ## Tests
@@ -741,6 +760,7 @@ hannibal/
 redteam.py             injection detector scorer → markdown + JSON
 agent_redteam.py       agent-level red-team: payload → model → guard, scored
 docker/                wraith image + default-deny egress entrypoint
+verify_egress.py       offline + live verification of the egress lock
 tests/test_safety.py   control tests
 ```
 
@@ -777,6 +797,7 @@ tests/test_safety.py   control tests
 - [x] Continuous watch mode: report only what changed each pass; sim injector measures time-to-detection
 - [ ] Live *followed* numbers from an instruct model that plans (the uncensored chat tunes tested declared recon done regardless)
 - [x] Run wraiths unprivileged in a container with egress limited to scope (`--sandbox`): default-deny netfilter egress derived from the same scope, all caps dropped but NET_ADMIN, non-root, read-only rootfs; refuses if no runtime (fails closed)
+- [x] Egress-lock verification (`verify_egress.py`): offline invariant checks in CI, plus a live off-scope-dropped / in-scope-reachable proof
 
 ## Legal
 
