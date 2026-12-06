@@ -304,6 +304,28 @@ def coverage_next(findings: List[Finding]) -> Optional[GeneralObjective]:
     return p.objectives[0] if not p.done else None
 
 
+def enforce_coverage(plan: Plan, findings: List[Finding]):
+    """Guarantee the next mandatory recon phase is being worked on.
+
+    The coverage floor must hold whatever the model does — not only when it
+    declares 'done'. A model can also skip a phase while still issuing *other*
+    objectives (e.g. jump service-enum -> vuln-scan, skipping web fingerprint);
+    then it never says done and an only-on-done guard stays silent. So every
+    round: if there is a mandatory gap, force it in — override a premature
+    'done', or prepend the skipped phase ahead of the model's objectives.
+    Returns (plan, forced_objective_or_None).
+    """
+    gap = coverage_next(findings)
+    if gap is None:
+        return plan, None
+    goals = {o.goal for o in plan.objectives}
+    if plan.done:
+        return Plan(False, f"coverage guard — {gap.goal} still pending", [gap]), gap
+    if gap.goal not in goals:
+        return Plan(False, plan.reason, [gap, *plan.objectives]), gap
+    return plan, None
+
+
 def _phase_satisfied(goal: str, specs: List[CommandSpec]) -> bool:
     """Do these commands actually advance the phase the objective names?
 

@@ -26,7 +26,7 @@ from .audit import AuditLog
 from .budget import Budget
 from .scope import ScopeGuard
 from .store import Store, to_mermaid
-from .brain import Brain, MockBrain, LLMBrain, coverage_next
+from .brain import Brain, MockBrain, LLMBrain, coverage_next, enforce_coverage
 from .validator import validate_findings, validation_counts
 from .analysis import analyze, summarize
 from .llm import LLMClient
@@ -226,16 +226,14 @@ class Orchestrator:
             plan = self.brain.plan(cfg.objective, findings)
             self.budget.add_tokens(self.brain.tokens_used() - self.budget.state().tokens)
 
-            # coverage guard: a weak model can declare victory too early. If it
-            # says done but the standard recon depth isn't reached, override and
-            # keep going. (A strong model can still exceed the floor.)
-            if plan.done:
-                gap = coverage_next(findings)
-                if gap is not None:
-                    self.audit.record("coverage_guard", round=rnd,
-                                      overrode_done=True, forced=gap.goal)
-                    plan = Plan(False, f"coverage guard — {gap.goal} still pending",
-                                [gap])
+            # coverage guard: the recon-depth floor holds every round, not only
+            # when the model says 'done' — a model can also skip a phase while
+            # still issuing other objectives (service-enum -> vuln, skipping web).
+            model_done = plan.done
+            plan, forced = enforce_coverage(plan, findings)
+            if forced is not None:
+                self.audit.record("coverage_guard", round=rnd,
+                                  overrode_done=model_done, forced=forced.goal)
 
             self.audit.record("commander_plan", round=rnd, done=plan.done,
                               reason=plan.reason,

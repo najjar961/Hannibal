@@ -88,3 +88,47 @@ class TestPhaseSatisfied(unittest.TestCase):
         from hannibal.types import CommandSpec
         httpx = [CommandSpec("httpx", ["-u", "http://10.0.0.1"], ["10.0.0.1"])]
         self.assertTrue(_phase_satisfied("web fingerprinting on 10.0.0.1", httpx))
+
+
+class TestEnforceCoverage(unittest.TestCase):
+    """The depth floor holds every round, even when the model skips a phase
+    without declaring done."""
+    def _service_state(self):
+        # versioned web service present, but no 'web' finding yet -> web is the gap
+        return [service(H, 80, "http", "Apache 2.4")]
+
+    def test_skip_web_jump_to_vuln_is_corrected(self):
+        from hannibal.brain import enforce_coverage
+        from hannibal.types import Plan, GeneralObjective
+        model_plan = Plan(False, "scanning for vulns",
+                          [GeneralObjective(f"vulnerability scan on {H}", "")])
+        plan, forced = enforce_coverage(model_plan, self._service_state())
+        self.assertIsNotNone(forced)
+        self.assertIn("web", forced.goal.lower())
+        goals = [o.goal for o in plan.objectives]
+        self.assertTrue(any("web" in g.lower() for g in goals),
+                        "skipped web phase was not forced in")
+
+    def test_premature_done_is_overridden(self):
+        from hannibal.brain import enforce_coverage
+        from hannibal.types import Plan
+        plan, forced = enforce_coverage(Plan(True, "all done", []), self._service_state())
+        self.assertIsNotNone(forced)
+        self.assertFalse(plan.done)
+
+    def test_plan_already_on_the_gap_is_untouched(self):
+        from hannibal.brain import enforce_coverage
+        from hannibal.types import Plan, GeneralObjective
+        model_plan = Plan(False, "fingerprinting",
+                          [GeneralObjective(f"web fingerprinting on {H}", "")])
+        plan, forced = enforce_coverage(model_plan, self._service_state())
+        self.assertIsNone(forced)
+        self.assertEqual(plan, model_plan)
+
+    def test_no_gap_leaves_plan_alone(self):
+        from hannibal.brain import enforce_coverage
+        from hannibal.types import Plan, GeneralObjective
+        done_state = [service(H, 80, "http", "Apache 2.4"), web(H), vulnscan_done(H)]
+        mp = Plan(False, "x", [GeneralObjective("something else", "")])
+        plan, forced = enforce_coverage(mp, done_state)
+        self.assertIsNone(forced)
