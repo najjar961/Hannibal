@@ -885,7 +885,7 @@ tests/test_safety.py   control tests
 - [x] Benchmark harness: score coverage, time and token cost per box against ground truth
 - [x] Per-tool output parsers for real `nmap -oX`, `httpx -json`
 - [x] Red-team the injection layer with a payload corpus and measure catch + false-positive rate
-- [x] Coverage guard so a weak model can't stop before full recon depth
+- [x] Coverage guard so a weak model can't stop before full recon depth — hardened so a model that skips host discovery (port-scans directly) or serves web on a non-standard port (8080/8443) still can't declare 'done' before service-version enum, web fingerprint and vuln scan
 - [x] Constrained decoding: schema-constrained plan/decompose output (json_schema → json_object → unconstrained ladder) so a weak model can't emit malformed JSON; the benchmark measures judgement, not JSON hygiene
 - [x] Autonomy metric: the benchmark reports how much of the planning the model drove vs the rule-fallback (`model%` + per-run fallback/augment counts) — turns "it plans autonomously" into a re-runnable number
 - [x] Deobfuscation layer (base64 / homoglyph / spacing / rot13) to beat mechanical evasion

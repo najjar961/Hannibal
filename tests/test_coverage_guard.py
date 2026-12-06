@@ -1,0 +1,75 @@
+"""Coverage guard: the Commander cannot declare 'done' while recon depth is
+missing — regardless of what the model says. Regression for a weak model that
+skips host discovery / service enum / web and stops early.
+"""
+import os
+import sys
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+from hannibal.types import Finding
+from hannibal.brain import coverage_next
+
+H = "10.10.10.5"
+
+
+def port(host, p, svc):  # a bare port scan: name, no version, no 'host' record
+    return Finding("port", f"{host}:{p}", f"{p}/tcp open ({svc})",
+                   {"port": p, "service": svc}, parent_target=host)
+
+def service(host, p, svc, ver):  # -sV: versioned
+    return Finding("service", f"{host}:{p}", f"{svc} {ver}",
+                   {"port": p, "service": svc, "version": ver}, parent_target=host)
+
+def web(host):
+    return Finding("web", host, "fingerprinted", {}, parent_target=host)
+
+def vulnscan_done(host):
+    return Finding("note", f"{host}:vs", "attack phase ran",
+                   {"phase": "vulnscan"}, parent_target=host)
+
+
+class TestCoverageGuard(unittest.TestCase):
+    def test_port_only_host_is_not_done(self):
+        # THE BUG: host known only via a port scan (no 'host' finding, no -sV).
+        # Must still demand service/version enumeration.
+        g = coverage_next([port(H, 80, "http"), port(H, 22, "ssh")])
+        self.assertIsNotNone(g, "port-only host wrongly treated as complete")
+        self.assertIn("service", g.goal.lower())
+
+    def test_services_without_versions_force_enum(self):
+        # names but no versions -> not service-enumerated
+        g = coverage_next([port(H, 80, "http")])
+        self.assertIn("service", g.goal.lower())
+
+    def test_versioned_then_web_fingerprint_required(self):
+        g = coverage_next([service(H, 80, "http", "Apache 2.4")])
+        self.assertIsNotNone(g)
+        self.assertIn("web", g.goal.lower())
+
+    def test_web_on_nonstandard_port_still_detected(self):
+        # web only on 8080 — the old 80/443-only check missed this
+        g = coverage_next([service(H, 8080, "http-proxy", "Jetty 9.4")])
+        self.assertIsNotNone(g)
+        self.assertIn("web", g.goal.lower())
+
+    def test_web_fingerprinted_then_vuln_scan_required(self):
+        g = coverage_next([service(H, 80, "http", "Apache 2.4"), web(H)])
+        self.assertIsNotNone(g)
+        self.assertIn("vuln", g.goal.lower())
+
+    def test_full_depth_is_done(self):
+        g = coverage_next([service(H, 80, "http", "Apache 2.4"), web(H),
+                           vulnscan_done(H)])
+        self.assertIsNone(g, "fully-enumerated host should be complete")
+
+    def test_non_web_host_done_after_versions(self):
+        # a host with only ssh needs no web/vuln phase
+        g = coverage_next([service(H, 22, "ssh", "OpenSSH 8.2")])
+        self.assertIsNone(g)
+
+
+if __name__ == "__main__":
+    unittest.main()

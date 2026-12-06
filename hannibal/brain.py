@@ -86,7 +86,7 @@ def _host_next(findings: List[Finding], host: str):
     if ports and not _has_for(findings, "service", host):
         return GeneralObjective(f"service and version enumeration on {host}",
                                 "turn open ports into service facts")
-    if (80 in ports or 443 in ports) and not _has_for(findings, "web", host):
+    if _host_has_web_surface(findings, host) and not _has_for(findings, "web", host):
         return GeneralObjective(f"web fingerprinting on {host}", "titles and tech")
     if _has_for(findings, "web", host) and not _attack_phase_resolved(findings, host):
         return GeneralObjective(f"vulnerability scan on {host}",
@@ -100,10 +100,49 @@ def _attack_phase_resolved(findings: List[Finding], host: str) -> bool:
                and _host_of(f, host) for f in findings)
 
 
+def _all_hosts(findings: List[Finding]) -> List[str]:
+    """Every host known from ANY finding, not just an nmap -sn 'host' record.
+
+    A model that skips host discovery and port-scans directly still produces
+    'port' findings; without this, such a host is invisible to the completeness
+    check and the campaign is declared done with no service/web/vuln work. The
+    coverage guard must see the host however it was discovered.
+    """
+    out: List[str] = []
+    seen = set()
+    def add(h: str) -> None:
+        if h and h not in seen:
+            seen.add(h)
+            out.append(h)
+    for f in findings:
+        if f.kind == "host":
+            add(f.target)
+        elif f.kind in ("port", "service"):
+            add(f.parent_target or (f.target.split(":")[0] if f.target else ""))
+        elif f.kind in ("web", "endpoint", "vuln", "idor"):
+            add(f.parent_target or "")
+    return out
+
+
+def _host_has_web_surface(findings: List[Finding], host: str) -> bool:
+    """A web server on any web port/banner, not only 80/443 (8080, 8443, ...)."""
+    for f in findings:
+        if f.kind not in ("port", "service") or not _host_of(f, host):
+            continue
+        d = f.data or {}
+        port = d.get("port")
+        svc = str(d.get("service") or "")
+        ver = str(d.get("version") or "")
+        if (isinstance(port, int) and port in _WEB_PORTS) or _WEB_SVC.search(svc) \
+                or _WEB_SVC.search(ver):
+            return True
+    return False
+
+
 def rule_plan(objective: str, findings: List[Finding]) -> Plan:
-    hosts = _live_hosts(findings)
+    hosts = _all_hosts(findings)
     # nothing discovered yet -> sweep the scope for live hosts
-    if not hosts and not any(f.kind in ("port", "service") for f in findings):
+    if not hosts:
         return Plan(False, "no hosts yet — sweep the scope for live hosts",
                     [GeneralObjective("host discovery across the scope",
                                       "find every live host")])
