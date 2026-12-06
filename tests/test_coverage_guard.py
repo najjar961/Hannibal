@@ -73,3 +73,18 @@ class TestCoverageGuard(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPhaseSatisfied(unittest.TestCase):
+    """A crawler must not satisfy the web-fingerprint phase (it makes no 'web' finding)."""
+    def test_katana_alone_does_not_satisfy_web(self):
+        from hannibal.brain import _phase_satisfied
+        from hannibal.types import CommandSpec
+        katana = [CommandSpec("katana", ["-u", "http://10.0.0.1"], ["10.0.0.1"])]
+        self.assertFalse(_phase_satisfied("web fingerprinting on 10.0.0.1", katana))
+
+    def test_httpx_satisfies_web(self):
+        from hannibal.brain import _phase_satisfied
+        from hannibal.types import CommandSpec
+        httpx = [CommandSpec("httpx", ["-u", "http://10.0.0.1"], ["10.0.0.1"])]
+        self.assertTrue(_phase_satisfied("web fingerprinting on 10.0.0.1", httpx))

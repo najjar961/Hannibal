@@ -318,7 +318,10 @@ def _phase_satisfied(goal: str, specs: List[CommandSpec]) -> bool:
     if "service" in g:
         return "-sV" in joined
     if "web" in g:
-        return any(s.binary in ("httpx", "whatweb", "katana") for s in specs) or "http-title" in joined
+        # a fingerprinter (httpx/whatweb/http-title) produces the 'web' finding
+        # the completeness gate needs; katana only crawls endpoints, so it does
+        # NOT satisfy the web-fingerprint phase on its own.
+        return any(s.binary in ("httpx", "whatweb") for s in specs) or "http-title" in joined
     if "discovery" in g or "sweep" in g:
         return "-sn" in joined
     if "port" in g:
