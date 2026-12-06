@@ -18,6 +18,9 @@ Examples
   # prove what the tool did:
   hannibal verify-audit hannibal_run
   hannibal report hannibal_run --html
+
+  # watch a run live in the browser (read-only dashboard):
+  hannibal serve hannibal_run
 """
 from __future__ import annotations
 
@@ -178,6 +181,11 @@ def cmd_report(a: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_serve(a: argparse.Namespace) -> int:
+    from .serve import serve
+    return serve(a.path, host=a.host, port=a.port)
+
+
 def cmd_analyze(a: argparse.Namespace) -> int:
     import os
     from .store import Store
@@ -318,6 +326,14 @@ def build_parser() -> argparse.ArgumentParser:
                         help="map discovered services to known weaknesses (advisory)")
     an.add_argument("path", help="run directory")
     an.set_defaults(func=cmd_analyze)
+
+    sv = sub.add_parser("serve",
+                        help="read-only live dashboard for a run (watch it in a browser)")
+    sv.add_argument("path", help="run directory (contains hannibal.sqlite / audit.log)")
+    sv.add_argument("--host", default="127.0.0.1",
+                    help="bind address (default 127.0.0.1; off-localhost warns)")
+    sv.add_argument("--port", type=int, default=8787, help="port (default 8787)")
+    sv.set_defaults(func=cmd_serve)
     return p
 
 

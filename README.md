@@ -135,6 +135,9 @@ hannibal verify-audit hannibal_run
 hannibal report hannibal_run
 hannibal report hannibal_run --html   # shareable HTML scan report
 
+# watch it work live in a browser (read-only dashboard):
+hannibal serve hannibal_run           # → http://127.0.0.1:8787
+
 # think like a pentester: map discovered services to known weaknesses (advisory)
 hannibal analyze hannibal_run
 ```
@@ -292,6 +295,29 @@ That is the "attacks nonstop" claim turned into a measured number: a weakness
 appears, and Hannibal finds — and confirms — it within the same monitoring
 cycle. The injector is a sim/demo device only; it never runs against, or sends
 anything to, a real system.
+
+---
+
+## Live dashboard
+
+The HTML report is a post-mortem. `serve` is the live view — point it at a run
+directory and watch the loop work in a browser: the task queue draining,
+findings appearing, coverage climbing, the audit chain growing. It auto-refreshes
+every couple of seconds.
+
+```bash
+hannibal serve hannibal_run            # → http://127.0.0.1:8787
+hannibal serve hannibal_run --port 9000
+```
+
+It is **read-only by design**: the findings DB is opened in SQLite `mode=ro`, it
+answers **GET only** (405 otherwise) on three routes (`/`, `/api/state`,
+`/healthz`) with no file serving and so no path-traversal surface, there is **no
+endpoint that can start, stop or alter a run**, and it binds `127.0.0.1` by
+default. Zero dependencies (stdlib `http.server`). A read-only reader and the
+orchestrator's writer coexist safely in SQLite, so the dashboard never slows a
+run, and its numbers come from the same asset-graph/coverage code the report
+uses — so the live view and the final report can't disagree.
 
 ---
 
@@ -674,7 +700,7 @@ hannibal.py            thin shim so `python hannibal.py` still works
 benchmark.py           benchmark harness → markdown + JSON scorecard
 targets.example.json   template for real HTB/THM boxes (`--targets`)
 hannibal/
-  cli.py               argparse CLI (run / verify-audit / report / analyze)
+  cli.py               argparse CLI (run / watch / retest / serve / report / analyze / verify-audit)
   analysis.py          read-only service → known-weakness mapping
   orchestrator.py      round loop + parallel workers
   brain.py             MockBrain (deterministic) + LLMBrain (real model)
@@ -685,6 +711,8 @@ hannibal/
   audit.py             hash-chained audit log
   budget.py            kill-switch / budgets
   store.py             SQLite queue + findings graph (Mermaid export)
+  assets.py            asset graph + discovered-vs-tested coverage
+  serve.py             read-only live dashboard (stdlib http.server)
   htmlreport.py        self-contained HTML scan report
   eval.py              full-pipeline scorecard vs ground truth + run history
   watch.py             continuous monitor loop + simulated-lab vuln injector
@@ -730,6 +758,7 @@ tests/test_safety.py   control tests
 - [x] Per-finding remediation guidance (defensive recommendations) on every vulnerability and CVE lead in the report
 - [x] Validator: confirm each detection from its own evidence before it counts (non-destructive; injection-tainted evidence never auto-confirms)
 - [x] Continuous watch mode: report only what changed each pass; sim injector measures time-to-detection
+- [x] Read-only live dashboard (`hannibal serve`): watch the queue, findings, coverage and audit chain in a browser as a run happens — GET-only, SQLite `mode=ro`, no control surface, stdlib-only
 - [ ] Live *followed* numbers from an instruct model that plans (the uncensored chat tunes tested declared recon done regardless)
 - [ ] Run wraiths unprivileged in a container with egress limited to scope
 
