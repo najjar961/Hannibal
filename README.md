@@ -163,6 +163,22 @@ stopped: objective complete   rounds=5 commands=5 ~tokens=410
 findings: {'host': 1, 'port': 3, 'service': 3, 'web': 2}
 ```
 
+## One-command demo
+
+See the whole system in under a minute — one command runs an engagement and then
+produces all four artifacts: the client HTML report, the cross-host attack-path
+graph, the egress-lock proof, and the command to watch it live.
+
+```bash
+python demo.py                       # safe offline demo against the built-in lab
+python demo.py --execute --sandbox --scope 192.168.56.0/24   # real run, containerized
+```
+
+It defaults to dry-run against the built-in lab, so it needs no network, Docker
+or VMs and is safe to screen-record.
+
+---
+
 ### Scanning a whole network
 
 Give it a range instead of one host and it sweeps for live hosts, then enumerates
@@ -786,6 +802,7 @@ Deterministic, offline, model-free — same as the rest of the analysis layer.
 pyproject.toml         packaging + `hannibal` console command
 hannibal.py            thin shim so `python hannibal.py` still works
 benchmark.py           benchmark harness → markdown + JSON scorecard
+demo.py                one-command end-to-end demo (report + paths + egress proof)
 targets.example.json   template for real HTB/THM boxes (`--targets`)
 hannibal/
   cli.py               argparse CLI (run / watch / retest / serve / paths / report / analyze / verify-audit)
