@@ -763,6 +763,28 @@ box              ports   recall  svc    web   rounds  cmds   secs
 Every open port discovered, 23 of 24 services versioned, converging on its own
 in 5 rounds — no human in the loop.
 
+### Building a track record
+
+One scorecard proves little; a growing record proves a lot. `track_record.py`
+wraps the benchmark, scores a batch of boxes, and **appends** the result to
+`track_record.jsonl` while regenerating a human-readable `TRACK_RECORD.md` —
+so each validation session accumulates into one evidence file (what it found,
+on which boxes, how autonomously, over time) that a design partner or employer
+can actually read.
+
+```bash
+# deterministic, no setup — proves the pipeline:
+python track_record.py --label "sim baseline"
+
+# real boxes you're authorized to scan (on the VPN, with a model):
+python track_record.py --targets targets.json --backend openai \
+    --base-url http://127.0.0.1:1234/v1 --model qwen2.5-7b-instruct \
+    --label "HTB easy batch"
+```
+
+Run it after each session; the record is the difference between "impressive
+project" and "this works on real targets."
+
 ## Attack-surface analysis
 
 Recon tells you *what's there*; the next question a pentester asks is *what's
@@ -821,6 +843,7 @@ hannibal.py            thin shim so `python hannibal.py` still works
 benchmark.py           benchmark harness → markdown + JSON scorecard
 demo.py                one-command end-to-end demo (report + paths + egress proof)
 prove_autonomy.py      run a real model vs the lab, report how much it drove
+track_record.py        accumulate benchmark runs into a growing TRACK_RECORD.md
 targets.example.json   template for real HTB/THM boxes (`--targets`)
 hannibal/
   cli.py               argparse CLI (run / watch / retest / serve / paths / report / analyze / verify-audit)
@@ -889,6 +912,7 @@ tests/test_safety.py   control tests
 - [x] Continuous watch mode: report only what changed each pass; sim injector measures time-to-detection
 - [x] Read-only live dashboard (`hannibal serve`): watch the queue, findings, coverage and audit chain in a browser as a run happens — GET-only, SQLite `mode=ro`, no control surface, stdlib-only
 - [x] Live autonomy numbers from a normal run (not just the benchmark): every model-backed `hannibal run` prints the `AUTONOMY:` line, and `prove_autonomy.py` averages it over several runs against the lab
+- [x] Validation track record (`track_record.py`): accumulate each benchmark session (sim or real HTB/THM boxes) into a growing `TRACK_RECORD.md` — recall, web, injection-caught and autonomy over time
 - [x] Run wraiths unprivileged in a container with egress limited to scope (`--sandbox`): default-deny netfilter egress derived from the same scope, all caps dropped but NET_ADMIN, non-root, read-only rootfs; refuses if no runtime (fails closed)
 - [x] Egress-lock verification (`verify_egress.py`): offline invariant checks in CI, plus a live off-scope-dropped / in-scope-reachable proof
 
