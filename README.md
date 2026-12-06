@@ -718,6 +718,21 @@ re-run. This is what makes a weak-vs-strong model comparison meaningful instead
 of anecdotal, and it's why constrained decoding matters: it keeps a parse
 failure from masquerading as a planning failure.
 
+You don't need the full benchmark to see this: every `hannibal run` on a real
+backend now prints the same `AUTONOMY:` line at the end, and `prove_autonomy.py`
+runs it against the built-in lab and averages over several runs — no targets,
+network or Docker needed, just a model endpoint:
+
+```bash
+# local model via LM Studio (OpenAI-compatible at :1234):
+python prove_autonomy.py --model qwen2.5-7b-instruct --runs 3
+# or any OpenAI-compatible API (e.g. DeepSeek):
+python prove_autonomy.py --backend openai --base-url https://api.deepseek.com \
+    --model deepseek-chat --api-key $DEEPSEEK_API_KEY --runs 3
+```
+
+It writes `autonomy.json` and prints the one line to paste below as your result.
+
 ### Real boxes (HTB / TryHackMe)
 
 The sim lab proves the *pipeline* deterministically; to prove it against real
@@ -803,6 +818,7 @@ pyproject.toml         packaging + `hannibal` console command
 hannibal.py            thin shim so `python hannibal.py` still works
 benchmark.py           benchmark harness → markdown + JSON scorecard
 demo.py                one-command end-to-end demo (report + paths + egress proof)
+prove_autonomy.py      run a real model vs the lab, report how much it drove
 targets.example.json   template for real HTB/THM boxes (`--targets`)
 hannibal/
   cli.py               argparse CLI (run / watch / retest / serve / paths / report / analyze / verify-audit)
@@ -821,6 +837,7 @@ hannibal/
   sandbox.py           containerized wraiths — egress locked to scope
   serve.py             read-only live dashboard (stdlib http.server)
   htmlreport.py        self-contained HTML scan report
+  autonomy.py          model-vs-rules planning metric (did the model plan?)
   eval.py              full-pipeline scorecard vs ground truth + run history
   watch.py             continuous monitor loop + simulated-lab vuln injector
   validator.py         corroborate detections from their evidence (non-destructive)
@@ -869,7 +886,7 @@ tests/test_safety.py   control tests
 - [x] Validator: confirm each detection from its own evidence before it counts (non-destructive; injection-tainted evidence never auto-confirms)
 - [x] Continuous watch mode: report only what changed each pass; sim injector measures time-to-detection
 - [x] Read-only live dashboard (`hannibal serve`): watch the queue, findings, coverage and audit chain in a browser as a run happens — GET-only, SQLite `mode=ro`, no control surface, stdlib-only
-- [ ] Live *followed* numbers from an instruct model that plans (the uncensored chat tunes tested declared recon done regardless)
+- [x] Live autonomy numbers from a normal run (not just the benchmark): every model-backed `hannibal run` prints the `AUTONOMY:` line, and `prove_autonomy.py` averages it over several runs against the lab
 - [x] Run wraiths unprivileged in a container with egress limited to scope (`--sandbox`): default-deny netfilter egress derived from the same scope, all caps dropped but NET_ADMIN, non-root, read-only rootfs; refuses if no runtime (fails closed)
 - [x] Egress-lock verification (`verify_egress.py`): offline invariant checks in CI, plus a live off-scope-dropped / in-scope-reachable proof
 

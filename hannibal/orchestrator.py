@@ -357,9 +357,13 @@ class Orchestrator:
         self.final_counts = counts
         self.suspicious_findings = sum(
             1 for f in self.store.all_findings() if f.suspicious)
+        from . import autonomy as _autonomy
+        _stats = self.brain.stats() if hasattr(self.brain, "stats") else None
+        self.autonomy = _autonomy.summarize(_stats)
         self.audit.record("run_end", reason=self.stopped_reason,
                           rounds=state.rounds, commands=state.commands,
-                          tokens=state.tokens, findings=sum(counts.values()))
+                          tokens=state.tokens, findings=sum(counts.values()),
+                          autonomy=self.autonomy)
         # write the findings graph
         graph = to_mermaid(self.store.all_findings())
         gpath = os.path.join(self.cfg.workdir, "findings_graph.mmd")
@@ -371,6 +375,9 @@ class Orchestrator:
         self._log(f"rounds={state.rounds} commands={state.commands} "
                   f"~tokens={state.tokens} elapsed={state.elapsed}s")
         self._log(f"findings: {counts}")
+        if self.autonomy:
+            self._log(_autonomy.format_line(self.autonomy))
+            self._log(_autonomy.explain())
         self._log(f"graph → {gpath}")
         self._log(f"audit → {os.path.join(self.cfg.workdir, 'audit.log')} "
                   f"(verify with: hannibal verify-audit {self.cfg.workdir})")
