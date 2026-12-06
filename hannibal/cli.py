@@ -21,6 +21,9 @@ Examples
 
   # watch a run live in the browser (read-only dashboard):
   hannibal serve hannibal_run
+
+  # chain findings into cross-host attack paths:
+  hannibal paths hannibal_run
 """
 from __future__ import annotations
 
@@ -200,6 +203,28 @@ def cmd_serve(a: argparse.Namespace) -> int:
     return serve(a.path, host=a.host, port=a.port)
 
 
+def cmd_paths(a: argparse.Namespace) -> int:
+    from .store import Store
+    from .attackpaths import build_paths, render_text, to_mermaid
+    db = os.path.join(a.path, "hannibal.sqlite")
+    if not os.path.exists(db):
+        print(f"error: no run at {a.path!r} (expected {db})", file=sys.stderr)
+        return 2
+    store = Store(db)
+    try:
+        findings = store.all_findings()
+    finally:
+        store.close()
+    paths = build_paths(findings, limit=a.limit)
+    print(render_text(paths))
+    if a.mermaid is not None and paths:
+        out = a.mermaid if isinstance(a.mermaid, str) else os.path.join(a.path, "attack_paths.mmd")
+        with open(out, "w", encoding="utf-8") as fh:
+            fh.write(to_mermaid(paths))
+        print(f"\nattack graph \u2192 {out}")
+    return 0
+
+
 def cmd_analyze(a: argparse.Namespace) -> int:
     import os
     from .store import Store
@@ -366,6 +391,14 @@ def build_parser() -> argparse.ArgumentParser:
                     help="bind address (default 127.0.0.1; off-localhost warns)")
     sv.add_argument("--port", type=int, default=8787, help="port (default 8787)")
     sv.set_defaults(func=cmd_serve)
+
+    pa = sub.add_parser("paths",
+                        help="derive cross-host attack paths from a run")
+    pa.add_argument("path", help="run directory (contains hannibal.sqlite)")
+    pa.add_argument("--mermaid", nargs="?", const=True, default=None,
+                    help="also write a Mermaid attack graph (default <run>/attack_paths.mmd)")
+    pa.add_argument("--limit", type=int, default=20, help="max paths to show")
+    pa.set_defaults(func=cmd_paths)
     return p
 
 
