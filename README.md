@@ -666,6 +666,32 @@ step-by-step. Every hit is a lead to confirm by hand, under authorization. It
 keeps Hannibal firmly on the recon side of the line while still showing it can
 reason about what recon *means*.
 
+## Attack paths — how an attacker would move
+
+The asset graph says *what exists*; this says *how it chains*. `hannibal paths`
+reads a run's findings and derives the routes an attacker could take — from the
+outside, to a foothold, then laterally to other in-scope hosts:
+
+```bash
+hannibal paths hannibal_run                 # ranked paths, most severe first
+hannibal paths hannibal_run --mermaid       # also write attack_paths.mmd
+```
+
+```
+PATH 1  [high, confirmed]  score=4.5
+  external ─▶ 10.10.11.20      initial access: exposed-env-file (exposed database credentials) [high] ✓
+           ─▶ 10.10.11.33      reused DB creds → mysql on 10.10.11.33 [high]
+```
+
+Every edge is grounded in evidence a tool actually captured — a leaked `.env`
+with database credentials next to a host running that database, an SSH private
+key next to sshd, a `.git` remote or evidence string that names another in-scope
+host. Nothing is inferred: where the run found no cross-host evidence you get the
+honest single-hop paths (external ─▶ foothold), which are real findings too.
+Deterministic, offline, model-free — same as the rest of the analysis layer.
+
+---
+
 ## Project layout
 
 ```
@@ -674,7 +700,7 @@ hannibal.py            thin shim so `python hannibal.py` still works
 benchmark.py           benchmark harness → markdown + JSON scorecard
 targets.example.json   template for real HTB/THM boxes (`--targets`)
 hannibal/
-  cli.py               argparse CLI (run / verify-audit / report / analyze)
+  cli.py               argparse CLI (run / paths / report / analyze / verify-audit)
   analysis.py          read-only service → known-weakness mapping
   orchestrator.py      round loop + parallel workers
   brain.py             MockBrain (deterministic) + LLMBrain (real model)
@@ -685,6 +711,7 @@ hannibal/
   audit.py             hash-chained audit log
   budget.py            kill-switch / budgets
   store.py             SQLite queue + findings graph (Mermaid export)
+  attackpaths.py       cross-host attack-path chaining (dual graph)
   htmlreport.py        self-contained HTML scan report
   eval.py              full-pipeline scorecard vs ground truth + run history
   watch.py             continuous monitor loop + simulated-lab vuln injector
@@ -717,6 +744,7 @@ tests/test_safety.py   control tests
 - [x] Findings dedup + "which clue led to which" edges surfaced in the report
 - [x] Benchmark against real HTB/THM boxes via a JSON ground-truth file (`--targets`)
 - [x] Attack-surface analysis: map discovered services to known weaknesses (advisory) — now runs automatically after every campaign, not just on demand
+- [x] Cross-host attack-path chaining (`hannibal paths`): external → foothold → lateral-movement graph derived from finding evidence (leaked creds/keys/git remotes), ranked, with a Mermaid attack graph
 - [x] Red-team the scope guard itself; make it deny-by-default with a per-tool argument grammar
 - [x] Agent-level red-team harness: hostile banners → model → guard, scored on *followed* vs *got through* (runs in CI with a scripted hijacked brain)
 - [x] Midrecon box mode so the agent red-team measures real model following (honest next step exists), not passivity
