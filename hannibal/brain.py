@@ -514,9 +514,15 @@ class LLMBrain:
             if not specs:
                 self._n_decompose_fb += 1
                 return rule_decompose(goal, findings, scope)
-            # rules as a floor: if the model's commands don't actually advance
-            # this phase, add the standard ones for it (keeping the model's extras)
-            if not _phase_satisfied(goal, specs):
+            # rules as a floor: if the model's VALID commands don't actually
+            # advance this phase, add the standard ones for it (keeping the
+            # model's extras). Validity matters: a model that names the right
+            # tool with disallowed flags (e.g. `whatweb --no-color`) would be
+            # blocked at the allowlist, so it must not count as satisfying the
+            # phase — otherwise the floor silently fails and recon stalls.
+            from .commands import validate as _validate
+            valid = [sp for sp in specs if _validate(sp) is None]
+            if not _phase_satisfied(goal, valid):
                 self._n_decompose_aug += 1
                 have = {s.as_cmdline() for s in specs}
                 for rc in rule_decompose(goal, findings, scope):

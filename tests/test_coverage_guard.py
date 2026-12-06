@@ -132,3 +132,28 @@ class TestEnforceCoverage(unittest.TestCase):
         mp = Plan(False, "x", [GeneralObjective("something else", "")])
         plan, forced = enforce_coverage(mp, done_state)
         self.assertIsNone(forced)
+
+
+class TestValidityAwareAugment(unittest.TestCase):
+    """A model that names the right tool with disallowed flags must NOT satisfy
+    the phase — the valid rule command has to be augmented in."""
+    def test_invalid_whatweb_triggers_augmentation(self):
+        import json as _json
+        from hannibal.brain import LLMBrain
+        from hannibal.commands import validate
+
+        class _FakeClient:
+            def chat_json(self, messages, schema=None, name=None):
+                # the exact shape the 7B produced: right tool, disallowed flags
+                return _json.dumps({"commands": [
+                    {"binary": "whatweb",
+                     "args": ["--no-color", "--no-progress"],
+                     "targets": ["10.0.0.1"]}]})
+
+        brain = LLMBrain(_FakeClient(), ["10.0.0.1"])
+        findings = [service("10.0.0.1", 80, "http", "Apache 2.4")]
+        specs = brain.decompose("web fingerprinting on 10.0.0.1", findings, ["10.0.0.1"])
+        valid_web = [s for s in specs
+                     if validate(s) is None and s.binary in ("httpx", "whatweb")]
+        self.assertTrue(valid_web, "no valid web command was augmented in")
+        self.assertGreaterEqual(brain.stats()["decompose_augmented"], 1)
