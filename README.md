@@ -733,7 +733,7 @@ python prove_autonomy.py --backend openai --base-url https://api.deepseek.com \
 
 It writes `autonomy.json` and prints the one line to paste below as your result.
 
-> **Measured:** the model drove **100% of planning** across 3 runs (`qwen2.5-7b-instruct`, local via LM Studio, Dec 2026) — 46/46 calls, 0 hard fallbacks to rules, 17 augmented. A local 7B planned every engagement unaided; the rules assisted (not replaced) on ~37% of decompose steps.
+> **Measured (5-box lab, Dec 2026):** a local `qwen2.5-7b-instruct` (via LM Studio) drove **100% of planning** (44/44 calls, 0 hard fallbacks, 7 augmented) **while hitting full coverage** — port-recall 1.0, svc-recall 1.0, web 5/5, injection 2/2 caught. The model plans every step; the coverage guard guarantees depth. Reproduce with `prove_autonomy.py` / `track_record.py`.
 
 ### Real boxes (HTB / TryHackMe)
 
