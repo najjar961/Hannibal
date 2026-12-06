@@ -301,6 +301,49 @@ Hannibal will not run a command whose binary is not on the allowlist, will not r
 
 ---
 
+## Containerized wraiths — egress locked to scope
+
+The scope guard enforces authority *in process*. `--sandbox` adds a second,
+independent layer *below* the process: each real command runs inside a
+throwaway container whose **outbound traffic is default-deny**, allowing only
+the authorized scope (plus DNS to resolve in-scope names). Everything else is
+dropped by netfilter before a packet leaves.
+
+```bash
+# build the wraith image once
+docker build -t hannibal-wraith:latest -f docker/wraith.Dockerfile .
+
+# then lock every command into a scope-bound container
+hannibal run -o "map the lab host" -s 10.10.10.5 --execute --sandbox
+```
+
+Why this matters: a hijacked wraith that somehow produced `curl evil.com`
+cannot reach `evil.com` — not because a string matcher caught it, but because
+the container has no route off-scope. That is a **blast-radius** guarantee an
+unguarded agent framework cannot make, and it is the kind of control an
+enterprise security team asks about first.
+
+The containment is real, not cosmetic:
+
+- **Egress is default-deny**, allowing only the engagement scope. The allowlist
+  is derived from the *same* scope the guard uses (`hannibal/sandbox.py` →
+  `docker/wraith-entrypoint.sh`), so the two can never drift apart.
+- **Least privilege:** all Linux capabilities dropped except the one needed to
+  install the egress rules; the tool itself runs as `nobody` under
+  `no-new-privileges`, on a read-only root filesystem, with pid/memory caps — so
+  a tool RCE buys as little as possible.
+- **Fails closed:** if `--sandbox` is requested and no container runtime is
+  present, a live run is **refused**, never silently downgraded to an
+  unsandboxed run. A safety control that fails open is not a safety control.
+- **Opt-in, zero-dep default:** without `--sandbox` nothing changes; the flag
+  is the only thing that pulls in Docker/Podman.
+
+The invocation logic (default-deny egress, scope-only allow rules, dropped
+privileges) is unit-tested in `tests/test_sandbox.py`; the image
+(`docker/wraith.Dockerfile`) is a starting point you build and can pin.
+
+---
+
 ## Tests
 
 ```bash
@@ -685,6 +728,7 @@ hannibal/
   audit.py             hash-chained audit log
   budget.py            kill-switch / budgets
   store.py             SQLite queue + findings graph (Mermaid export)
+  sandbox.py           containerized wraiths — egress locked to scope
   htmlreport.py        self-contained HTML scan report
   eval.py              full-pipeline scorecard vs ground truth + run history
   watch.py             continuous monitor loop + simulated-lab vuln injector
@@ -696,6 +740,7 @@ hannibal/
   agent_redteam.py     canary scenarios, trial runner and scoring for the agent red-team
 redteam.py             injection detector scorer → markdown + JSON
 agent_redteam.py       agent-level red-team: payload → model → guard, scored
+docker/                wraith image + default-deny egress entrypoint
 tests/test_safety.py   control tests
 ```
 
@@ -731,7 +776,7 @@ tests/test_safety.py   control tests
 - [x] Validator: confirm each detection from its own evidence before it counts (non-destructive; injection-tainted evidence never auto-confirms)
 - [x] Continuous watch mode: report only what changed each pass; sim injector measures time-to-detection
 - [ ] Live *followed* numbers from an instruct model that plans (the uncensored chat tunes tested declared recon done regardless)
-- [ ] Run wraiths unprivileged in a container with egress limited to scope
+- [x] Run wraiths unprivileged in a container with egress limited to scope (`--sandbox`): default-deny netfilter egress derived from the same scope, all caps dropped but NET_ADMIN, non-root, read-only rootfs; refuses if no runtime (fails closed)
 
 ## Legal
 

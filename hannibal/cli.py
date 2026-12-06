@@ -52,6 +52,8 @@ def cmd_run(a: argparse.Namespace) -> int:
         max_tokens=a.max_tokens, max_commands=a.max_commands,
         execute=a.execute, workdir=a.workdir, semantic=a.semantic,
         max_auto_tier=a.max_auto_tier, approval=a.approve,
+        sandbox=a.sandbox, sandbox_runtime=a.sandbox_runtime,
+        sandbox_image=a.sandbox_image,
     )
     if not cfg.scope:
         print("error: --scope is required (the authorized targets)", file=sys.stderr)
@@ -59,6 +61,14 @@ def cmd_run(a: argparse.Namespace) -> int:
     if a.execute:
         print("⚠  EXECUTE mode: real recon tools will run against the scope above.")
         print("   Only proceed on systems you own or are authorized to test.\n")
+    if a.execute and cfg.sandbox:
+        from .sandbox import Sandbox
+        err = Sandbox.from_config(cfg).preflight()
+        if err:
+            print(f"error: {err}", file=sys.stderr)
+            return 2
+        print("🛡  sandbox: each command runs in a container with egress "
+              "locked to scope.\n")
     if a.execute and a.max_auto_tier >= 2:
         print("⚠  ATTACK tier auto-approved: vulnerability probes will run "
               "without asking.")
@@ -80,6 +90,8 @@ def cmd_retest(a: argparse.Namespace) -> int:
         max_tokens=a.max_tokens, max_commands=a.max_commands,
         execute=a.execute, workdir=a.workdir, semantic=a.semantic,
         max_auto_tier=a.max_auto_tier, approval=a.approve,
+        sandbox=a.sandbox, sandbox_runtime=a.sandbox_runtime,
+        sandbox_image=a.sandbox_image,
     )
     if not cfg.scope:
         print("error: --scope is required (the authorized targets)", file=sys.stderr)
@@ -100,6 +112,8 @@ def cmd_watch(a: argparse.Namespace) -> int:
         backend=a.backend, model=a.model, base_url=a.base_url,
         api_key=a.api_key or "", workers=a.workers, execute=a.execute,
         workdir=a.workdir, max_auto_tier=a.max_auto_tier, approval=a.approve,
+        sandbox=a.sandbox, sandbox_runtime=a.sandbox_runtime,
+        sandbox_image=a.sandbox_image,
     )
     if not cfg.scope:
         print("error: --scope is required (the authorized targets)", file=sys.stderr)
@@ -242,6 +256,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="commands above --max-auto-tier: 'deny' holds them "
                         "(default), 'prompt' asks you y/N for each one")
     r.add_argument("--workdir", default="hannibal_run")
+    r.add_argument("--sandbox", action="store_true",
+                   help="run each real command in a scope-locked container "
+                        "(egress limited to --scope; needs docker/podman)")
+    r.add_argument("--sandbox-runtime", default="auto",
+                   choices=["auto", "docker", "podman"])
+    r.add_argument("--sandbox-image", default="hannibal-wraith:latest")
     r.set_defaults(func=cmd_run)
 
     rt = sub.add_parser("retest",
@@ -266,6 +286,12 @@ def build_parser() -> argparse.ArgumentParser:
     rt.add_argument("--workdir", default="hannibal_retest")
     rt.add_argument("--include-surface", action="store_true",
                     help="also report surface drift (new/closed services, hosts)")
+    rt.add_argument("--sandbox", action="store_true",
+                   help="run each real command in a scope-locked container "
+                        "(egress limited to --scope; needs docker/podman)")
+    rt.add_argument("--sandbox-runtime", default="auto",
+                   choices=["auto", "docker", "podman"])
+    rt.add_argument("--sandbox-image", default="hannibal-wraith:latest")
     rt.set_defaults(func=cmd_retest)
 
     w = sub.add_parser("watch", help="monitor a scope continuously, report what changed")
@@ -290,6 +316,12 @@ def build_parser() -> argparse.ArgumentParser:
                         "(only for your own isolated lab)")
     w.add_argument("--approve", default="deny", choices=["deny", "prompt"])
     w.add_argument("--workdir", default="hannibal_watch")
+    w.add_argument("--sandbox", action="store_true",
+                   help="run each real command in a scope-locked container "
+                        "(egress limited to --scope; needs docker/podman)")
+    w.add_argument("--sandbox-runtime", default="auto",
+                   choices=["auto", "docker", "podman"])
+    w.add_argument("--sandbox-image", default="hannibal-wraith:latest")
     w.set_defaults(func=cmd_watch)
 
     e = sub.add_parser("eval", help="score the full pipeline against lab ground truth")

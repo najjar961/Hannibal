@@ -49,6 +49,14 @@ class RunConfig:
     #   "prompt" — the operator is asked y/N on the console for each one
     approval: str = "deny"
 
+    # containment: run each real command inside a scope-locked container
+    # (opt-in; needs docker/podman). Egress is locked to `scope`, so a
+    # hijacked wraith cannot reach anything off-scope even if the in-process
+    # guard were bypassed. A live run is refused if the runtime is absent.
+    sandbox: bool = False
+    sandbox_runtime: str = "auto"          # auto | docker | podman
+    sandbox_image: str = "hannibal-wraith:latest"
+
     # output
     quiet: bool = False                   # suppress per-step console logging
     fresh: bool = True                    # clear prior findings/audit in workdir at start
@@ -57,4 +65,5 @@ class RunConfig:
         mode = "EXECUTE" if self.execute else "DRY-RUN"
         return (f"objective={self.objective!r} scope={self.scope} "
                 f"backend={self.backend} mode={mode} workers={self.workers} "
-                f"auto-tier≤{self.max_auto_tier} approval={self.approval}")
+                f"auto-tier≤{self.max_auto_tier} approval={self.approval}"
+                + (f" sandbox={self.sandbox_runtime}" if self.sandbox else ""))

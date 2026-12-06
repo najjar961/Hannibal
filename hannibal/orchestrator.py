@@ -57,6 +57,9 @@ class Orchestrator:
         self.audit = AuditLog(os.path.join(cfg.workdir, "audit.log"),
                               key=os.environ.get("HANNIBAL_AUDIT_KEY"))
         self.scope = ScopeGuard(cfg.scope)
+        from .sandbox import Sandbox
+        # None unless --sandbox: wraps real commands in a scope-locked container
+        self.sandbox = Sandbox.from_config(cfg)
         self.budget = Budget(cfg.max_rounds, cfg.max_seconds,
                              cfg.max_tokens, cfg.max_commands)
         self.brain: Brain = self._build_brain()
@@ -172,7 +175,8 @@ class Orchestrator:
         # 5. execute (or simulate)
         self.audit.record("command_exec", task=task.id, cmd=spec.as_cmdline(),
                           mode="execute" if self.cfg.execute else "dry-run")
-        output = cmd.run(spec, self.cfg.execute, self.cfg.command_timeout)
+        output = cmd.run(spec, self.cfg.execute, self.cfg.command_timeout,
+                         sandbox=self.sandbox)
         self.store.finish_task(task.id, "done", output)
 
         # 6. parse -> findings (+ injection scan on untrusted output)
@@ -205,7 +209,9 @@ class Orchestrator:
     def run(self) -> None:
         cfg = self.cfg
         self.audit.record("run_start", objective=cfg.objective, scope=cfg.scope,
-                          backend=cfg.backend, execute=cfg.execute)
+                          backend=cfg.backend, execute=cfg.execute,
+                          sandbox=(self.sandbox.resolved_runtime()
+                                   if self.sandbox else None))
         self._log(f"\n⚔  HANNIBAL — {cfg.summary()}\n" + "─" * 60)
 
         while True:

@@ -398,15 +398,27 @@ def _with_structured_output(spec: CommandSpec) -> List[str]:
     return args
 
 
-def run(spec: CommandSpec, execute: bool, timeout: int) -> str:
-    """Run (or simulate) an already scope-approved, validated command."""
+def run(spec: CommandSpec, execute: bool, timeout: int, sandbox=None) -> str:
+    """Run (or simulate) an already scope-approved, validated command.
+
+    With `sandbox` (a hannibal.sandbox.Sandbox), a real command runs inside a
+    container whose egress is locked to the authorized scope, instead of
+    directly on the host. If sandboxing was requested but cannot be done safely
+    (no runtime), the command is refused rather than run unsandboxed.
+    """
     if not execute:
         return _simulate(spec)
-    if shutil.which(spec.binary) is None:
+    argv = [spec.binary, *_with_structured_output(spec)]
+    if sandbox is not None and getattr(sandbox, "enabled", False):
+        err = sandbox.preflight()
+        if err:
+            return f"[sandbox-refused] {err}"
+        argv = sandbox.wrap(argv)          # [runtime, run, ..., binary, *args]
+    elif shutil.which(spec.binary) is None:
         return f"[skipped] {spec.binary} not installed on this host"
     try:
         proc = subprocess.run(
-            [spec.binary, *_with_structured_output(spec)],
+            argv,
             capture_output=True, text=True, timeout=timeout, shell=False,
         )
         out = (proc.stdout or "") + (proc.stderr or "")
