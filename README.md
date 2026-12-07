@@ -785,6 +785,8 @@ python track_record.py --targets targets.json --backend openai \
 Run it after each session; the record is the difference between "impressive
 project" and "this works on real targets."
 
+When you have real-target sessions in the record, `python validation_summary.py` renders them into a single clean HTML page — headline recall/autonomy/injection numbers, a per-box table, methodology and honest caveats — the one-pager you hand a design partner or employer.
+
 ## Attack-surface analysis
 
 Recon tells you *what's there*; the next question a pentester asks is *what's
@@ -844,6 +846,7 @@ benchmark.py           benchmark harness → markdown + JSON scorecard
 demo.py                one-command end-to-end demo (report + paths + egress proof)
 prove_autonomy.py      run a real model vs the lab, report how much it drove
 track_record.py        accumulate benchmark runs into a growing TRACK_RECORD.md
+validation_summary.py  distil the real-target track record into one shareable HTML page
 targets.example.json   template for real HTB/THM boxes (`--targets`)
 hannibal/
   cli.py               argparse CLI (run / watch / retest / serve / paths / report / analyze / verify-audit)
