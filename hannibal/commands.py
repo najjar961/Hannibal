@@ -368,6 +368,25 @@ def _simulate(spec: CommandSpec) -> str:
     return f"[simulated] {line}\n(no notable output)"
 
 
+def _targets_all_single(targets: List[str]) -> bool:
+    """True if every target is a single host (bare IP, /32, or hostname), not a
+    CIDR range. Decides whether -Pn is safe on an nmap -sn sweep: on one host it
+    makes an ICMP-blocked box (HTB, most real targets) still register as up; on a
+    range it would wrongly mark every address up.
+    """
+    import ipaddress
+    if not targets:
+        return False
+    for t in targets:
+        t = t.strip()
+        try:
+            if ipaddress.ip_network(t, strict=False).num_addresses > 1:
+                return False
+        except ValueError:
+            pass  # a hostname is a single host
+    return True
+
+
 def _with_structured_output(spec: CommandSpec) -> List[str]:
     """Add machine-readable output flags so real runs parse cleanly.
 
@@ -377,6 +396,12 @@ def _with_structured_output(spec: CommandSpec) -> List[str]:
     args = list(spec.args)
     if spec.binary == "nmap" and "-oX" not in args:
         args += ["-oX", "-"]
+    # real targets often block ICMP (HTB, most prod): without -Pn nmap calls the
+    # host down and finds nothing. Add -Pn to port/service scans always, and to a
+    # host-discovery sweep only when the targets are single hosts (never a range).
+    if spec.binary == "nmap" and "-Pn" not in args:
+        if "-sn" not in args or _targets_all_single(spec.targets):
+            args.append("-Pn")
     if spec.binary == "httpx":
         if "-json" not in args:
             args.append("-json")
