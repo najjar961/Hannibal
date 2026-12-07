@@ -907,6 +907,7 @@ tests/test_safety.py   control tests
 - [x] Web crawl (katana): discovers real endpoints incl. parameterized ones; feeds the attack phase and flags IDOR candidates for future access-control testing
 - [x] Access-control / IDOR test: differential object-reference check over parameterized endpoints — finds broken object-level authorization scanners can't, detection-only, tier-gated, scope-bound
 - [x] Client-ready HTML report: executive summary with risk rating + severity rollup, a Vulnerabilities section (confirmed/needs-review + evidence), recon inventory, CVE leads, provenance graph, audit badge
+- [x] Unified report: the HTML report now also carries the cross-host **attack-path** graph, the **planning-autonomy** figure in the header, and a **containment** badge when the run was sandboxed — one client-ready document instead of scattered command output
 - [x] Per-finding remediation guidance (defensive recommendations) on every vulnerability and CVE lead in the report
 - [x] Validator: confirm each detection from its own evidence before it counts (non-destructive; injection-tainted evidence never auto-confirms)
 - [x] Continuous watch mode: report only what changed each pass; sim injector measures time-to-detection

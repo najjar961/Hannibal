@@ -157,3 +157,28 @@ class TestValidityAwareAugment(unittest.TestCase):
                      if validate(s) is None and s.binary in ("httpx", "whatweb")]
         self.assertTrue(valid_web, "no valid web command was augmented in")
         self.assertGreaterEqual(brain.stats()["decompose_augmented"], 1)
+
+
+class TestReportSections(unittest.TestCase):
+    """The unified report surfaces attack paths, autonomy, and containment."""
+    def test_attack_paths_section_renders(self):
+        from hannibal.htmlreport import _attack_paths_section
+        fs = [Finding("host", "10.0.0.1", "up"),
+              Finding("vuln", "10.0.0.1:cve", "x",
+                      {"template": "cve-x", "severity": "critical",
+                       "evidence": ["uid=0"], "validated": True},
+                      parent_target="10.0.0.1")]
+        html = _attack_paths_section(fs)
+        self.assertIn("Attack paths", html)
+        self.assertIn("10.0.0.1", html)
+
+    def test_attack_paths_empty_when_no_footholds(self):
+        from hannibal.htmlreport import _attack_paths_section
+        self.assertEqual(_attack_paths_section([Finding("host", "10.0.0.1", "up")]), "")
+
+    def test_containment_badge_when_sandboxed(self):
+        import tempfile
+        from hannibal.htmlreport import _assurance
+        with tempfile.TemporaryDirectory() as d:
+            self.assertNotIn("Containment", _assurance(d, True, 0, sandbox=None))
+            self.assertIn("Containment", _assurance(d, True, 0, sandbox="docker"))

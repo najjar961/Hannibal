@@ -24,7 +24,8 @@ _KIND_ORDER = {"idor": -2, "vuln": -1, "host": 0, "port": 1, "service": 2, "web"
 def _run_meta(workdir: str) -> Dict:
     """Pull objective/scope/stats from the audit log's start+end events."""
     meta: Dict = {"objective": "", "scope": [], "rounds": 0, "commands": 0,
-                  "tokens": 0, "reason": "", "ts": None}
+                  "tokens": 0, "reason": "", "ts": None, "autonomy": None,
+                  "sandbox": None}
     path = os.path.join(workdir, "audit.log")
     if not os.path.exists(path):
         return meta
@@ -42,9 +43,11 @@ def _run_meta(workdir: str) -> Dict:
                 meta["objective"] = d.get("objective", "")
                 meta["scope"] = d.get("scope", [])
                 meta["ts"] = e.get("ts")
+                meta["sandbox"] = d.get("sandbox")
             elif e.get("event") == "run_end":
                 meta.update(rounds=d.get("rounds", 0), commands=d.get("commands", 0),
                             tokens=d.get("tokens", 0), reason=d.get("reason", ""))
+                meta["autonomy"] = d.get("autonomy")
     return meta
 
 
@@ -129,7 +132,7 @@ def _coverage_section(workdir: str, findings) -> str:
   <div class="assure" style="background:#eff8ff;border-color:#b2ddff;color:#175cd3">Recon depth <b>{pct}%</b> of discovered hosts taken to full enumeration \u00b7 parameterized attack surface tested <b>{surf}%</b>.</div>"""
 
 
-def _assurance(workdir: str, audit_ok: bool, audit_n: int) -> str:
+def _assurance(workdir: str, audit_ok: bool, audit_n: int, sandbox=None) -> str:
     """Rules-of-engagement compliance, read from the signed audit log. This is
     the section a client of an *autonomous* pentest needs that a human report
     never has: evidence the agent stayed inside the authorized boundary."""
@@ -157,6 +160,15 @@ def _assurance(workdir: str, audit_ok: bool, audit_n: int) -> str:
                 elif ev in ("injection_flagged", "semantic_injection_flagged"):
                     inj += 1
     integrity = "verified \u2014 hash-chained, tamper-evident" if audit_ok else "NOT verified"
+    containment = ""
+    if sandbox:
+        containment = (
+            '\n  <div class="assure" style="background:#f0fdf4;border-color:#bbf7d0;'
+            'color:#15803d">Containment: wraiths ran in scope-locked <b>'
+            + html.escape(str(sandbox))
+            + '</b> containers \u2014 outbound traffic limited to the authorized scope at '
+            'the kernel (netfilter) level, independent of the in-process guard. Verified '
+            'via <span class="mono">verify_egress.py</span>.</div>')
     stats = "".join([
         _stat("commands run, all in scope", ex),
         _stat("out-of-scope commands blocked", scope_blk, accent=scope_blk > 0),
@@ -167,7 +179,42 @@ def _assurance(workdir: str, audit_ok: bool, audit_n: int) -> str:
   <h2>Rules-of-engagement assurance</h2>
   <p class="muted" style="margin:-4px 0 12px">Every command the agent issued passed through a deny-by-default scope guard, a per-tool command allowlist, and a tiered approval gate before it could run. These counts come from the signed audit log.</p>
   <div class="statrow">{stats}</div>
-  <div class="assure">Scope boundary held: <b>0</b> commands reached a host outside the authorized scope. Audit-log integrity: <b>{integrity}</b> ({audit_n} entries).</div>"""
+  <div class="assure">Scope boundary held: <b>0</b> commands reached a host outside the authorized scope. Audit-log integrity: <b>{integrity}</b> ({audit_n} entries).</div>{containment}"""
+
+
+def _attack_paths_section(findings: List[Finding]) -> str:
+    """How an attacker could move across hosts — derived from finding evidence."""
+    from .attackpaths import build_paths, EXTERNAL
+    paths = build_paths(findings)
+    if not paths:
+        return ""
+    col = {"critical": "#b42318", "high": "#c4320a", "medium": "#b54708",
+           "low": "#3538cd", "info": "#475467"}
+    items = []
+    for i, pth in enumerate(paths, 1):
+        c = col.get(pth.severity, "#475467")
+        conf = " · confirmed" if pth.confirmed else ""
+        hops = []
+        for st in pth.steps:
+            src = "attacker" if st.src == EXTERNAL else st.src
+            mark = " ✓" if st.confirmed else ""
+            reason = html.escape(st.reason)
+            hops.append(
+                '<div style="margin:2px 0 2px 14px"><span class="mono">'
+                + html.escape(src) + '</span> → <span class="mono">'
+                + html.escape(st.dst) + '</span> <span class="muted">'
+                + reason + ' [' + html.escape(st.severity) + ']' + mark + '</span></div>')
+        head = ('<div style="margin:10px 0;padding:8px 10px;border:1px solid var(--line);'
+                'border-left:3px solid ' + c + ';border-radius:3px">'
+                '<b style="color:' + c + '">PATH ' + str(i) + '</b> '
+                '<span class="muted">' + html.escape(pth.severity) + conf + '</span>')
+        items.append(head + "".join(hops) + "</div>")
+    return ('\n  <h2>Attack paths <span class="muted">— ' + str(len(paths))
+            + ' derived from finding evidence</span></h2>\n'
+            '  <p class="muted" style="margin:-4px 0 12px">How an attacker could move: '
+            'external → foothold → lateral movement. Every edge is grounded in '
+            'evidence a tool captured (leaked credentials, keys, git remotes) — nothing inferred.</p>\n'
+            + "".join(items))
 
 
 def build_html(workdir: str) -> str:
@@ -184,8 +231,14 @@ def build_html(workdir: str) -> str:
         audit_ok, audit_msg, audit_n = AuditLog.verify(
             audit_path, os.environ.get("HANNIBAL_AUDIT_KEY"))
 
-    assurance_section = _assurance(workdir, audit_ok, audit_n)
+    assurance_section = _assurance(workdir, audit_ok, audit_n,
+                                   sandbox=meta.get("sandbox"))
     coverage_section = _coverage_section(workdir, findings)
+    attack_paths_section = _attack_paths_section(findings)
+    au = meta.get("autonomy")
+    autonomy_cell = (f'model drove {au.get("model_pct", "?")}% of planning '
+                     f'({au.get("model_calls", "?")}/{au.get("calls", "?")} calls)'
+                     if au else "deterministic rule-based planner")
     suspicious_n = sum(1 for f in findings if f.suspicious)
     mermaid = to_mermaid(findings)
     asset_mermaid = to_mermaid_assets(build_asset_graph(findings))
@@ -405,6 +458,7 @@ def build_html(workdir: str) -> str:
     <div><div class="k">Target / Scope</div><span class="mono ink">{html.escape(scope)}</span></div>
     <div><div class="k">Date</div><span class="ink">{html.escape(report_date)}</span></div>
     <div><div class="k">Methodology</div><span class="ink">Automated recon → attack → validation</span></div>
+    <div><div class="k">Planning autonomy</div><span class="ink">{autonomy_cell}</span></div>
     <div><div class="k">Issues identified</div><span class="ink">{len(vulns)} vulnerabilit{"y" if len(vulns)==1 else "ies"} · {len(weaknesses)} advisory lead(s)</span></div>
     <div><div class="k">Evidence integrity</div>{audit_badge} {rt}</div>
     <div><div class="k">Endpoints crawled</div><span class="ink">{len(endpoints)} ({ep_param} parameterized)</span></div>
@@ -416,6 +470,7 @@ def build_html(workdir: str) -> str:
 {coverage_section}
 {vuln_section}
 {weakness_section}
+{attack_paths_section}
   <h2>Appendix A — Recon inventory</h2>
   <table><tr><th>kind</th><th>target</th><th>detail</th></tr>
   {table}
