@@ -12,3 +12,7 @@ eval_history.jsonl
 
 # delivered dev patches — not part of the project
 *.patch
+
+# test-account sessions for --auth (secrets) — only the example is committed
+auth*.json
+!auth.example.json

@@ -112,6 +112,57 @@ def check_access_control(urls: List[str], fetch: Callable[[str], Resp]) -> List[
     return out
 
 
+def check_cross_user(urls: List[str], fetch_a: Callable[[str], Resp],
+                     fetch_b: Callable[[str], Resp],
+                     fetch_anon: Callable[[str], Resp],
+                     a_name: str, b_name: str) -> List[Finding]:
+    """Cross-user (BOLA) test: can account B read what account A reads?
+
+    For each object reference A can open: if an anonymous request gets the same
+    thing, it's public — skip. Otherwise, if B gets the *same* response as A,
+    B is reading A's object. Responses are compared by coarse fingerprint only,
+    so a hit is reported as a lead to confirm (the object might be legitimately
+    shared between users), not as proven."""
+    out: List[Finding] = []
+    seen = set()
+    for url in urls:
+        key = _endpoint_key(url)
+        if key in seen:
+            continue
+        seen.add(key)
+        ra = fetch_a(url)
+        if not ra.ok:
+            continue
+        rn = fetch_anon(url)
+        if rn.ok and rn.fp == ra.fp:
+            continue                       # public object, not access-controlled
+        rb = fetch_b(url)
+        if not (rb.ok and rb.fp == ra.fp):
+            continue
+        host = urlsplit(url).hostname or url
+        out.append(Finding(
+            "idor", f"{url} [cross-user]",
+            "[HIGH] Broken object-level authorization — another user can read it (BOLA)",
+            {"template": "access-control-bola", "severity": "high",
+             "matched_at": url,
+             "evidence": [f"{url}: account {b_name!r} got the same response as "
+                          f"account {a_name!r}, while an anonymous request did not. "
+                          "Confirm the object belongs to "
+                          f"{a_name!r} and isn't meant to be shared."],
+             "accounts": [a_name, b_name],
+             "validated": False},
+            parent_target=host))
+    return out
+
+
+def drop_avoided(urls: List[str], avoid: str) -> List[str]:
+    """Never probe logout/delete-style URLs — a GET there can change state."""
+    if not avoid:
+        return list(urls)
+    rx = re.compile(avoid)
+    return [u for u in urls if not rx.search(urlsplit(u).path + "?" + urlsplit(u).query)]
+
+
 # --- fetchers -------------------------------------------------------------
 
 def sim_fetch(url: str) -> Resp:
@@ -130,15 +181,42 @@ def sim_fetch(url: str) -> Resp:
     return Resp(True, f"object-{ident}" if vulnerable else "same")
 
 
-def make_scoped_fetch(guard, timeout: float = 5.0) -> Callable[[str], Resp]:
-    """Real fetcher for --execute: two scoped GETs, in-scope only, body discarded."""
+def sim_fetch_as(who: str) -> Callable[[str], Resp]:
+    """Dry-run fetcher for one identity: 'a', 'b' (two accounts) or 'anon'."""
+    from .lab import resolve_box
+
+    def fetch(url: str) -> Resp:
+        parts = urlsplit(url)
+        box = resolve_box([parts.hostname or ""])
+        if box is None:
+            return Resp(False, "")
+        path = parts.path + ("?" + parts.query if parts.query else "")
+        behind_login = (parts.path in {p.split("?")[0] for p in box.auth_endpoints}
+                        or any(parts.path.startswith(b) for b in box.bola))
+        if not behind_login:
+            return sim_fetch(url)               # public surface: same for everyone
+        if who == "anon":
+            return Resp(True, "login-page")
+        if any(parts.path.startswith(pre) for pre in box.bola):
+            return Resp(True, f"object:{path}")  # no ownership check: same for A and B
+        return Resp(True, f"{who}:{path}")       # per-user content
+    return fetch
+
+
+def make_scoped_fetch(guard, timeout: float = 5.0,
+                      headers: Optional[dict] = None) -> Callable[[str], Resp]:
+    """Real fetcher for --execute: scoped GETs, in-scope only, body discarded.
+
+    `headers` carries a test account's session for the authenticated checks."""
     import urllib.request
+    extra = dict(headers or {})
 
     def fetch(url: str) -> Resp:
         if guard.why_out_of_scope(url) is not None:
             return Resp(False, "")      # never request anything out of scope
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Hannibal"})
+            req = urllib.request.Request(url, headers={"User-Agent": "Hannibal",
+                                                       **extra})
             with urllib.request.urlopen(req, timeout=timeout) as r:  # noqa: S310
                 body = r.read(8192)
                 status = getattr(r, "status", 200)

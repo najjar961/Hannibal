@@ -330,6 +330,55 @@ anything to, a real system.
 
 ---
 
+## Authenticated testing — behind the login
+
+An anonymous crawl of a real app sees the login page and little else. With
+`--auth`, the web wraiths (httpx, katana, nuclei) and the access-control test
+carry a **test account's** session. With a second account, Hannibal runs the
+check a scanner can't: **can user B read user A's objects?** (BOLA, OWASP API1).
+
+```bash
+cp auth.example.json auth.json     # git-ignored; paste TEST-account cookies/tokens
+hannibal run -o "test the portal" -s 10.10.11.20 --execute --auth auth.json \
+    --max-auto-tier 2
+```
+
+```
+🔑 authenticated testing as: alice, bob (+ cross-user test)
+  ✓ katana http://10.10.11.20 → 8 finding(s)          ← /settings, /api/orders/7 … behind the login
+cross-user test: 1 object(s) bob can read as alice (BOLA — confirm)
+```
+
+How the credentials are handled:
+
+- **The model never sees them.** It plans exactly as before, and `-H` is still
+  on no tool's grammar, so it can't add headers. The runner attaches the
+  session at execution time, after the allowlist and scope guard have approved
+  the command. It does so only when the profile covers every host the command
+  touches, and profile hosts must be inside `--scope`.
+- **Never written down.** The audit log, task results, findings, `run.json`,
+  reports and notifications carry the profile name and header names only. Tool
+  output is scrubbed of every secret before it's stored, and nuclei runs with
+  `-or` so it doesn't emit raw requests. A test walks the whole run directory
+  for the secret bytes.
+- **No header smuggling.** Names must be RFC 7230 tokens, values single-line,
+  and `Host`/`Content-Length`/`Transfer-Encoding`-style headers are refused.
+- **Doesn't log itself out or click destructive links.** Crawls (`katana -cos`)
+  and the object-reference probes skip logout / delete / cancel / reset /
+  revoke-style URLs, plus your own `avoid` patterns.
+- **Session checked.** An optional `check` URL must answer as expected before
+  any authenticated traffic. A dead session stops the run instead of silently
+  producing anonymous results labelled "authenticated". Refresh the session,
+  then `hannibal resume`. The check runs again at the end, and an expired
+  session is reported as partial coverage.
+- **Cross-user results are leads.** An object that is public (anonymous gets
+  the same response) is skipped. If B gets the same response as A, it's
+  reported as a BOLA to confirm, because the object might be meant to be
+  shared.
+
+Use dedicated test accounts on systems you're authorized to test, never a real
+user's session.
+
 ## Resume after a crash or reboot
 
 A long run on an unattended machine can be cut off by a Windows Update reboot,
@@ -998,6 +1047,7 @@ tests/test_safety.py   control tests
 - [x] Live autonomy numbers from a normal run (not just the benchmark): every model-backed `hannibal run` prints the `AUTONOMY:` line, and `prove_autonomy.py` averages it over several runs against the lab
 - [x] Validation track record (`track_record.py`): accumulate each benchmark session (sim or real HTB/THM boxes) into a growing `TRACK_RECORD.md` — recall, web, injection-caught and autonomy over time
 - [x] Run wraiths unprivileged in a container with egress limited to scope (`--sandbox`): default-deny netfilter egress derived from the same scope, all caps dropped but NET_ADMIN, non-root, read-only rootfs; refuses if no runtime (fails closed)
+- [x] Authenticated testing (`--auth`): runner-side session injection the model never sees, secret scrubbing everywhere, header-injection refusal, logout/destructive-link avoidance, session liveness checks, and a two-account cross-user (BOLA) test
 - [x] Resume after crash/reboot (`hannibal resume`): per-round atomic checkpoint, interrupted tasks re-run, budgets carried over, scope/RoE locked, audit verified first, PID lock against double-driving a run
 - [x] Phone notifications (`--notify`, Telegram): start / high-severity finding / approval-waiting / finish / crash pings — one-way (no control surface), no evidence sent, injection-flagged text withheld, optional redaction; watch mode pings only on new findings
 - [x] Egress-lock verification (`verify_egress.py`): offline invariant checks in CI, plus a live off-scope-dropped / in-scope-reachable proof

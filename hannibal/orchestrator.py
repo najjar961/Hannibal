@@ -71,6 +71,12 @@ class Orchestrator:
                              cfg.max_tokens, cfg.max_commands)
         self.brain: Brain = self._build_brain()
         self.judge = self._build_judge()
+        # authenticated testing: sessions are attached by the runner, never
+        # handed to the model; a bad/out-of-scope auth file fails here
+        self.auth = None
+        if cfg.auth_file:
+            from .auth import load as _load_auth
+            self.auth = _load_auth(cfg.auth_file, self.scope)
         from .notify import from_config as _notifier_from_config
         # NullNotifier unless --notify; a misconfiguration fails here, before
         # any traffic, rather than silently running without the pings
@@ -191,15 +197,27 @@ class Orchestrator:
             return
         self.budget.add_command()
 
-        # 5. execute (or simulate)
+        # 5. execute (or simulate) — a test-account session is attached here,
+        # after every check, and only when it covers all of the command's hosts
+        from .auth import AUTHED_TOOLS
+        profile = (self.auth.profile_for(spec.targets)
+                   if self.auth is not None and spec.binary in AUTHED_TOOLS else None)
         self.audit.record("command_exec", task=task.id, cmd=spec.as_cmdline(),
-                          mode="execute" if self.cfg.execute else "dry-run")
+                          mode="execute" if self.cfg.execute else "dry-run",
+                          **({"auth": profile.name} if profile else {}))
         output = cmd.run(spec, self.cfg.execute, self.cfg.command_timeout,
-                         sandbox=self.sandbox)
+                         sandbox=self.sandbox, auth_profile=profile,
+                         avoid=self.auth.avoid_regex(profile) if profile else "")
+        if self.auth is not None:
+            output = self.auth.scrub(output)     # secrets never reach the store
         self.store.finish_task(task.id, "done", output)
 
         # 6. parse -> findings (+ injection scan on untrusted output)
         findings, sr = parse(spec, output, task.id)
+        if profile is not None:
+            for f in findings:
+                if f.kind in ("endpoint", "vuln", "web"):
+                    f.data = {**(f.data or {}), "auth": profile.name}
 
         # 6b. second-stage semantic judge: only when the regex pass is clean,
         # so the model cost is paid only where it might catch something new
@@ -224,6 +242,29 @@ class Orchestrator:
         tag = "⚑" if sr.suspicious else "✓"
         self._log(f"  {tag} {spec.binary} {' '.join(spec.targets)} "
                   f"→ {len(findings)} finding(s)")
+
+    def _auth_preflight(self) -> None:
+        """Log what sessions are in play and make sure they're alive.
+
+        Testing with a dead session would silently produce anonymous results
+        labelled 'authenticated', so a failed check stops the run before any
+        authenticated traffic (refresh the session, then `hannibal resume`)."""
+        if self.auth is None:
+            return
+        from .auth import AuthError, check_session
+        self.audit.record("auth_loaded", profiles=self.auth.describe())
+        names = ", ".join(p.name for p in self.auth.profiles)
+        self._log(f"🔑 authenticated testing as: {names}"
+                  + (" (+ cross-user test)" if self.auth.secondary else ""))
+        for p in self.auth.profiles:
+            if not self.cfg.execute or p.check is None:
+                continue
+            why = check_session(p, self.scope)
+            self.audit.record("auth_check", profile=p.name, phase="start",
+                              ok=why is None, reason=why or "")
+            if why:
+                raise AuthError(f"session for {p.name!r} isn't valid: {why}. "
+                                "Refresh it in the auth file, then resume.")
 
     def _sync_tokens(self) -> None:
         self.budget.add_tokens(self._token_base + self.brain.tokens_used()
@@ -259,6 +300,19 @@ class Orchestrator:
         self._ckpt = state
         self._requeued = self.store.requeue_interrupted()
         return self._requeued
+
+    def _authed_fetch(self, profile):
+        """A scoped fetcher carrying `profile`'s session only on hosts it covers."""
+        from .authz import make_scoped_fetch
+        from urllib.parse import urlsplit
+        with_s = make_scoped_fetch(self.scope, headers=profile.headers) if profile else None
+        without = make_scoped_fetch(self.scope)
+
+        def fetch(url):
+            if with_s is not None and profile.covers(urlsplit(url).hostname or ""):
+                return with_s(url)
+            return without(url)
+        return fetch
 
     def _drain_queue(self) -> None:
         """Wraiths run every pending task in parallel until the queue is empty."""
@@ -335,6 +389,7 @@ class Orchestrator:
                               sandbox=(self.sandbox.resolved_runtime()
                                        if self.sandbox else None))
             self._log(f"\n⚔  HANNIBAL — {cfg.summary()}\n" + "─" * 60)
+        self._auth_preflight()
 
         while True:
             stop = self.budget.check()
@@ -413,12 +468,19 @@ class Orchestrator:
         # reference is reachable (detection only, scope-bound, body discarded).
         # Gated exactly like the other attack-tier work: held unless authorized.
         from .authz import check_access_control, sim_fetch, make_scoped_fetch
+        from .authz import drop_avoided, check_cross_user, sim_fetch_as
+        from .auth import DEFAULT_AVOID
         param_eps = [str((f.data or {}).get("url")) for f in self.store.all_findings()
                      if f.kind == "endpoint" and (f.data or {}).get("parameterized")
                      and (f.data or {}).get("url")]
+        # never GET logout/delete-style object URLs, with or without a session
+        avoid = (self.auth.avoid_regex(self.auth.primary) if self.auth
+                 else "|".join(f"(?i:{a})" for a in DEFAULT_AVOID))
+        param_eps = drop_avoided(param_eps, avoid)
         if param_eps:
             if self.cfg.max_auto_tier >= cmd.TIER_ATTACK:
-                fetch = make_scoped_fetch(self.scope) if self.cfg.execute else sim_fetch
+                fetch = (self._authed_fetch(self.auth.primary if self.auth else None)
+                         if self.cfg.execute else sim_fetch)
                 idor = check_access_control(param_eps, fetch)
                 for f in idor:
                     self.store.add_finding(f)
@@ -428,10 +490,45 @@ class Orchestrator:
                 if idor:
                     self._log(f"\naccess-control test: {len(idor)} IDOR issue(s) "
                               f"on {len(param_eps)} parameterized endpoint(s)")
+                if self.auth is not None and self.auth.secondary is not None:
+                    a, b = self.auth.primary, self.auth.secondary
+                    if self.cfg.execute:
+                        fa, fb = self._authed_fetch(a), self._authed_fetch(b)
+                        fn = self._authed_fetch(None)
+                    else:
+                        fa, fb, fn = sim_fetch_as("a"), sim_fetch_as("b"), sim_fetch_as("anon")
+                    bola = check_cross_user(param_eps, fa, fb, fn, a.name, b.name)
+                    for f in bola:
+                        self.store.add_finding(f)
+                        self.notifier.finding(f)
+                    self.audit.record("cross_user_test", tested=len(param_eps),
+                                      accounts=[a.name, b.name], findings=len(bola))
+                    if bola:
+                        self._log(f"cross-user test: {len(bola)} object(s) "
+                                  f"{b.name} can read as {a.name} (BOLA — confirm)")
             else:
                 self.audit.record("access_control_held", tested=len(param_eps))
                 self._log(f"\naccess-control test held — {len(param_eps)} "
                           f"parameterized endpoint(s), attack tier not authorized")
+
+        # did the session survive the run? If not, authenticated coverage is
+        # partial — say so instead of letting it look like a clean result
+        if self.auth is not None and self.cfg.execute:
+            from .auth import check_session
+            for p in self.auth.profiles:
+                if p.check is None:
+                    continue
+                why = check_session(p, self.scope)
+                self.audit.record("auth_check", profile=p.name, phase="end",
+                                  ok=why is None, reason=why or "")
+                if why:
+                    self.store.add_finding(Finding(
+                        "note", f"auth-expired:{p.name}",
+                        f"session for {p.name!r} was no longer valid at the end "
+                        f"of the run ({why}) — authenticated coverage may be partial",
+                        {"phase": "auth", "status": "expired", "profile": p.name}))
+                    self._log(f"⚠ session {p.name!r} expired during the run — "
+                              "coverage behind the login may be partial")
 
         # validate detections before reporting: corroborate each vuln from the
         # evidence it already produced (non-destructive — no new traffic, no

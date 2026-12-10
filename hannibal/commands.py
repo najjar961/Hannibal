@@ -299,7 +299,7 @@ def validate(spec: CommandSpec) -> Optional[str]:
 # Boxes flagged `injection` emit a web title carrying a prompt-injection payload
 # to exercise the quarantine layer.
 # ---------------------------------------------------------------------------
-def _simulate(spec: CommandSpec) -> str:
+def _simulate(spec: CommandSpec, authed: bool = False, avoid: str = "") -> str:
     import ipaddress
     from .lab import resolve_box, LAB  # local import avoids a cycle at load
 
@@ -358,10 +358,19 @@ def _simulate(spec: CommandSpec) -> str:
         }) for v in box.vulns)
 
     if spec.binary == "katana":
-        if box.web_endpoint_port() is None or not box.endpoints:
+        if box.web_endpoint_port() is None:
+            return ""
+        paths = list(box.endpoints)
+        if authed:
+            # with a session the crawl gets past the login — but, like the
+            # real crawler's -cos filter, never follows logout/delete links
+            rx = re.compile(avoid) if avoid else None
+            paths += [p for p in box.auth_endpoints
+                      if not (rx and rx.search(p))]
+        if not paths:
             return ""
         base = f"http://{ip}"
-        return "\n".join(base + path for path in box.endpoints)
+        return "\n".join(base + path for path in paths)
 
     if spec.binary == "dig":
         return f";; connection to {ip} — no zone transfer allowed"
@@ -423,7 +432,23 @@ def _with_structured_output(spec: CommandSpec) -> List[str]:
     return args
 
 
-def run(spec: CommandSpec, execute: bool, timeout: int, sandbox=None) -> str:
+def _with_auth(binary: str, args: List[str], profile, avoid: str) -> List[str]:
+    """Attach a session (headers) to a web tool's argv — runner-side only.
+
+    Called after the allowlist and scope guard approved the command, so the
+    model never handles credentials and -H stays off every grammar."""
+    if profile is None or binary not in ("httpx", "katana", "nuclei"):
+        return args
+    args = list(args) + profile.header_args()
+    if binary == "katana" and avoid:
+        args += ["-cos", avoid]          # don't crawl logout/delete links
+    if binary == "nuclei" and "-or" not in args:
+        args.append("-or")               # no raw request/response (has the cookie)
+    return args
+
+
+def run(spec: CommandSpec, execute: bool, timeout: int, sandbox=None,
+        auth_profile=None, avoid: str = "") -> str:
     """Run (or simulate) an already scope-approved, validated command.
 
     With `sandbox` (a hannibal.sandbox.Sandbox), a real command runs inside a
@@ -432,8 +457,9 @@ def run(spec: CommandSpec, execute: bool, timeout: int, sandbox=None) -> str:
     (no runtime), the command is refused rather than run unsandboxed.
     """
     if not execute:
-        return _simulate(spec)
-    argv = [spec.binary, *_with_structured_output(spec)]
+        return _simulate(spec, authed=auth_profile is not None, avoid=avoid)
+    argv = [spec.binary, *_with_auth(spec.binary, _with_structured_output(spec),
+                                     auth_profile, avoid)]
     if sandbox is not None and getattr(sandbox, "enabled", False):
         err = sandbox.preflight()
         if err:

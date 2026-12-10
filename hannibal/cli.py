@@ -22,6 +22,9 @@ Examples
   # watch a run live in the browser (read-only dashboard):
   hannibal serve hannibal_run
 
+  # test behind the login (test accounts only; 2 accounts = cross-user test):
+  hannibal run -o "..." -s 10.10.11.20 --execute --auth auth.json
+
   # PC rebooted mid-run? pick it up where it stopped:
   hannibal resume hannibal_run          (add --execute if it was a live run)
 
@@ -71,6 +74,7 @@ def cmd_run(a: argparse.Namespace) -> int:
         sandbox=a.sandbox, sandbox_runtime=a.sandbox_runtime,
         sandbox_image=a.sandbox_image,
         notify=a.notify, notify_min=a.notify_min,
+        auth_file=a.auth or "",
     )
     if not cfg.scope:
         print("error: --scope is required (the authorized targets)", file=sys.stderr)
@@ -78,6 +82,11 @@ def cmd_run(a: argparse.Namespace) -> int:
     if cfg.notify:
         from .notify import preflight as _notify_preflight
         err = _notify_preflight()
+        if err:
+            print(f"error: {err}", file=sys.stderr)
+            return 2
+    if cfg.auth_file:
+        err = _auth_preflight(cfg)
         if err:
             print(f"error: {err}", file=sys.stderr)
             return 2
@@ -96,7 +105,41 @@ def cmd_run(a: argparse.Namespace) -> int:
         print("⚠  ATTACK tier auto-approved: vulnerability probes will run "
               "without asking.")
         print("   Use this only in your own isolated lab.\n")
-    Orchestrator(cfg).run()
+    return _run_orchestrator(cfg)
+
+
+def _auth_preflight(cfg):
+    """Validate the auth file against the scope before anything runs."""
+    from .auth import AuthError, load
+    from .scope import ScopeGuard
+    try:
+        ctx = load(cfg.auth_file, ScopeGuard(cfg.scope))
+    except AuthError as e:
+        return str(e)
+    names = ", ".join(p.name for p in ctx.profiles)
+    print(f"🔑 auth: {names}" + (" — cross-user test on" if ctx.secondary else ""))
+    if cfg.execute:
+        print("   use dedicated TEST accounts only — never a real user's session.")
+    return None
+
+
+def _run_orchestrator(cfg, state=None) -> int:
+    """Build + run, turning auth problems into a clear error instead of a trace."""
+    from .auth import AuthError
+    try:
+        orch = Orchestrator(cfg)
+    except (AuthError, RuntimeError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    if state is not None:
+        orch.prepare_resume(state)
+    try:
+        orch.run()
+    except AuthError as e:
+        print(f"\nerror: {e}", file=sys.stderr)
+        print(f"   (resume after fixing: hannibal resume {cfg.workdir}"
+              f"{' --execute' if cfg.execute else ''})", file=sys.stderr)
+        return 2
     return 0
 
 
@@ -116,6 +159,7 @@ def cmd_retest(a: argparse.Namespace) -> int:
         sandbox=a.sandbox, sandbox_runtime=a.sandbox_runtime,
         sandbox_image=a.sandbox_image,
         notify=a.notify, notify_min=a.notify_min,
+        auth_file=a.auth or "",
     )
     if not cfg.scope:
         print("error: --scope is required (the authorized targets)", file=sys.stderr)
@@ -123,6 +167,11 @@ def cmd_retest(a: argparse.Namespace) -> int:
     if cfg.notify:
         from .notify import preflight as _notify_preflight
         err = _notify_preflight()
+        if err:
+            print(f"error: {err}", file=sys.stderr)
+            return 2
+    if cfg.auth_file:
+        err = _auth_preflight(cfg)
         if err:
             print(f"error: {err}", file=sys.stderr)
             return 2
@@ -145,6 +194,7 @@ def cmd_watch(a: argparse.Namespace) -> int:
         sandbox=a.sandbox, sandbox_runtime=a.sandbox_runtime,
         sandbox_image=a.sandbox_image,
         notify=a.notify, notify_min=a.notify_min,
+        auth_file=a.auth or "",
     )
     if not cfg.scope:
         print("error: --scope is required (the authorized targets)", file=sys.stderr)
@@ -152,6 +202,11 @@ def cmd_watch(a: argparse.Namespace) -> int:
     if cfg.notify:
         from .notify import preflight as _notify_preflight
         err = _notify_preflight()
+        if err:
+            print(f"error: {err}", file=sys.stderr)
+            return 2
+    if cfg.auth_file:
+        err = _auth_preflight(cfg)
         if err:
             print(f"error: {err}", file=sys.stderr)
             return 2
@@ -464,6 +519,11 @@ def cmd_resume(a: argparse.Namespace) -> int:
         if err:
             print(f"error: {err}", file=sys.stderr)
             return 2
+    if cfg.auth_file:
+        err = _auth_preflight(cfg)
+        if err:
+            print(f"error: {err}", file=sys.stderr)
+            return 2
     if cfg.execute and cfg.sandbox:
         from .sandbox import Sandbox
         err = Sandbox.from_config(cfg).preflight()
@@ -479,10 +539,7 @@ def cmd_resume(a: argparse.Namespace) -> int:
     print(f"  scope:     {', '.join(cfg.scope)}")
     if cfg.execute:
         print("⚠  EXECUTE mode: real recon tools will run against the scope above.")
-    orch = Orchestrator(cfg)
-    orch.prepare_resume(state)
-    orch.run()
-    return 0
+    return _run_orchestrator(cfg, state)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -530,6 +587,10 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--notify-min", default="high",
                    choices=["low", "medium", "high", "critical"],
                    help="lowest vulnerability severity that pings (default high)")
+    r.add_argument("--auth", default="", metavar="FILE",
+                   help="test behind the login with test-account sessions from "
+                        "FILE (see auth.example.json); 2 accounts add the "
+                        "cross-user (BOLA) test")
     r.set_defaults(func=cmd_run)
 
     rt = sub.add_parser("retest",
@@ -567,6 +628,10 @@ def build_parser() -> argparse.ArgumentParser:
     rt.add_argument("--notify-min", default="high",
                    choices=["low", "medium", "high", "critical"],
                    help="lowest vulnerability severity that pings (default high)")
+    rt.add_argument("--auth", default="", metavar="FILE",
+                   help="test behind the login with test-account sessions from "
+                        "FILE (see auth.example.json); 2 accounts add the "
+                        "cross-user (BOLA) test")
     rt.set_defaults(func=cmd_retest)
 
     w = sub.add_parser("watch", help="monitor a scope continuously, report what changed")
@@ -604,6 +669,10 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("--notify-min", default="high",
                    choices=["low", "medium", "high", "critical"],
                    help="lowest vulnerability severity that pings (default high)")
+    w.add_argument("--auth", default="", metavar="FILE",
+                   help="test behind the login with test-account sessions from "
+                        "FILE (see auth.example.json); 2 accounts add the "
+                        "cross-user (BOLA) test")
     w.set_defaults(func=cmd_watch)
 
     e = sub.add_parser("eval", help="score the full pipeline against lab ground truth")

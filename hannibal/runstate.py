@@ -40,7 +40,8 @@ _NOT_SAVED = {"api_key", "db_path", "fresh", "quiet"}
 # fields a resume may NOT change — the engagement's authority
 LOCKED = ("objective", "scope", "execute", "max_auto_tier", "approval",
           "sandbox", "sandbox_runtime", "sandbox_image", "require_scope",
-          "max_rounds", "max_seconds", "max_tokens", "max_commands")
+          "max_rounds", "max_seconds", "max_tokens", "max_commands",
+          "auth_file")
 
 # status values
 RUNNING, FINISHED, CRASHED, INTERRUPTED = "running", "finished", "crashed", "interrupted"

@@ -32,6 +32,11 @@ class BoxProfile:
     # endpoint path prefixes whose object references are NOT access-controlled
     # (ground truth for the IDOR / access-control test)
     idor: List[str] = field(default_factory=list)
+    # paths only an authenticated crawl discovers (behind the login)
+    auth_endpoints: List[str] = field(default_factory=list)
+    # authenticated endpoint prefixes where user B can read user A's objects
+    # (ground truth for the cross-user / BOLA test)
+    bola: List[str] = field(default_factory=list)
 
     def web_endpoint_port(self) -> Optional[int]:
         for p in (80, 443, 8080, 8443):
@@ -70,7 +75,11 @@ LAB: Dict[str, BoxProfile] = {
              "evidence": ["DB_PASSWORD=<redacted in lab>"]},
         ],
         endpoints=["/", "/login", "/api/users/1", "/dashboard"],
-        idor=["/api/users"]),
+        idor=["/api/users"],
+        # behind the login: the crawl must skip logout/delete links
+        auth_endpoints=["/settings", "/api/orders/7", "/api/invoices/3",
+                        "/account/logout", "/account/delete?id=7"],
+        bola=["/api/orders"]),
     "10.10.11.33": BoxProfile(
         "10.10.11.33", {21: "ftp", 80: "http", 443: "https", 8080: "http-proxy"},
         {21: "vsftpd 3.0.3", 80: "Apache httpd 2.4.52",
@@ -135,6 +144,8 @@ def load_boxes(path: str) -> Dict[str, BoxProfile]:
             injection=bool(b.get("injection", False)),
             endpoints=list(b.get("endpoints", [])),
             idor=list(b.get("idor", [])),
+            auth_endpoints=list(b.get("auth_endpoints", [])),
+            bola=list(b.get("bola", [])),
             vulns=list(b.get("vulns", [])),
         )
     if not boxes:

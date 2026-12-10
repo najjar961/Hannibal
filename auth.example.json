@@ -1,0 +1,17 @@
+{
+  "_comment": "Copy to auth.json (git-ignored) and fill in sessions of TEST accounts only. Cookie or Authorization from your browser's dev tools after logging in. The first profile is the one the wraiths use; a second account enables the cross-user (BOLA) test. 'check' is optional but recommended: a page that only answers as expected while logged in.",
+  "profiles": [
+    {
+      "name": "alice",
+      "hosts": ["10.10.11.20"],
+      "headers": {"Cookie": "session=PASTE_ALICE_SESSION_COOKIE"},
+      "check": {"url": "http://10.10.11.20/dashboard", "expect_status": 200, "expect_text": "Logout"},
+      "avoid": ["/billing/cancel"]
+    },
+    {
+      "name": "bob",
+      "hosts": ["10.10.11.20"],
+      "headers": {"Authorization": "Bearer PASTE_BOB_TOKEN"}
+    }
+  ]
+}

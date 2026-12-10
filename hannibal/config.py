@@ -57,6 +57,10 @@ class RunConfig:
     sandbox_runtime: str = "auto"          # auto | docker | podman
     sandbox_image: str = "hannibal-wraith:latest"
 
+    # authenticated testing: path to a JSON file of test-account sessions
+    # (see auth.py). The path is recorded; the secrets in it never are.
+    auth_file: str = ""
+
     # phone notifications (Telegram; credentials from the environment only —
     # see notify.py). One-way: the bot never receives commands.
     notify: bool = False
