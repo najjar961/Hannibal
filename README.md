@@ -330,6 +330,39 @@ anything to, a real system.
 
 ---
 
+## Resume after a crash or reboot
+
+A long run on an unattended machine can be cut off by a Windows Update reboot,
+a power cut or a crash. Every run now keeps a checkpoint (`<workdir>/run.json`,
+rewritten atomically each round) next to its SQLite store and audit log, so it
+can pick up where it stopped:
+
+```bash
+hannibal resume hannibal_run              # a dry-run, or after Ctrl-C
+hannibal resume hannibal_run --execute    # a live run: --execute again to confirm
+hannibal resume hannibal_run --execute --notify
+```
+
+Commands that were mid-flight when the process died are re-run, not trusted.
+The round that was cut off is finished before the Commander plans the next one.
+The audit chain simply continues, with a `run_resumed` entry.
+
+A resume is a way to restart traffic while nobody's watching closely, so it is
+strict:
+
+- **Authority is locked.** Objective, scope, execute mode, risk tier, approval
+  policy, sandbox and budget limits come from the checkpoint and can't be
+  changed. A dry run can't be resumed as a live one. Only the model endpoint,
+  workers and notifications may change.
+- **No fresh budget.** Rounds, commands, tokens and active time already spent
+  carry over. Downtime between the crash and the resume doesn't count.
+- **Evidence first.** The audit log must verify before anything runs again. A
+  tampered or truncated log refuses the resume.
+- **One writer.** A PID lock means a run that is still alive can't be resumed,
+  or wiped by a new run in the same workdir, from a second terminal.
+- **Finished runs stay finished**, and the API key is never written to the
+  checkpoint.
+
 ## Phone notifications (Telegram)
 
 Running Hannibal on a box you reach over remote desktop? Add `--notify` and it
@@ -965,6 +998,7 @@ tests/test_safety.py   control tests
 - [x] Live autonomy numbers from a normal run (not just the benchmark): every model-backed `hannibal run` prints the `AUTONOMY:` line, and `prove_autonomy.py` averages it over several runs against the lab
 - [x] Validation track record (`track_record.py`): accumulate each benchmark session (sim or real HTB/THM boxes) into a growing `TRACK_RECORD.md` — recall, web, injection-caught and autonomy over time
 - [x] Run wraiths unprivileged in a container with egress limited to scope (`--sandbox`): default-deny netfilter egress derived from the same scope, all caps dropped but NET_ADMIN, non-root, read-only rootfs; refuses if no runtime (fails closed)
+- [x] Resume after crash/reboot (`hannibal resume`): per-round atomic checkpoint, interrupted tasks re-run, budgets carried over, scope/RoE locked, audit verified first, PID lock against double-driving a run
 - [x] Phone notifications (`--notify`, Telegram): start / high-severity finding / approval-waiting / finish / crash pings — one-way (no control surface), no evidence sent, injection-flagged text withheld, optional redaction; watch mode pings only on new findings
 - [x] Egress-lock verification (`verify_egress.py`): offline invariant checks in CI, plus a live off-scope-dropped / in-scope-reachable proof
 

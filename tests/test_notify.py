@@ -162,7 +162,15 @@ class TestRunWiring(unittest.TestCase):
         self.assertIn(notify.TOKEN_ENV, err.getvalue())
 
     def test_watch_pings_only_new_findings(self):
+        import copy
+        from hannibal import lab as _lab
         from hannibal.watch import run_watch, demo_injector
+        snapshot = copy.deepcopy(_lab.LAB)          # the injector mutates the lab
+
+        def _restore():
+            _lab.LAB.clear()
+            _lab.LAB.update(snapshot)
+        self.addCleanup(_restore)
         out = []
         n = notify.Notifier(out.append, interval=0, min_severity="low")
         cfg = RunConfig(objective="w", scope=["10.10.10.0/24"],

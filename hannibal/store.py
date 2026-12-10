@@ -75,6 +75,23 @@ class Store:
                                (status, result[:8000], task_id))
             self._conn.commit()
 
+    def requeue_interrupted(self) -> int:
+        """After a crash, tasks left 'running' never finished: put them back.
+
+        A command that was mid-flight when the process died is re-run rather
+        than trusted — its output was never parsed. Returns how many."""
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE tasks SET status='pending', result='' WHERE status='running'")
+            self._conn.commit()
+            return cur.rowcount
+
+    def pending_count(self) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS n FROM tasks WHERE status='pending'").fetchone()
+            return int(row["n"])
+
     # -- findings -----------------------------------------------------------
     def add_finding(self, f: Finding) -> int:
         """Insert a finding, deduped by (kind, target).

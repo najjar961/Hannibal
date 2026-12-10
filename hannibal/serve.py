@@ -157,6 +157,8 @@ def _run_meta(workdir: str) -> Dict[str, Any]:
 _AUDIT_SUMMARY = {
     "run_start": lambda d: f"run started · {d.get('objective', '')[:60]}",
     "run_end": lambda d: f"run ended · {d.get('reason', '')[:60]}",
+    "run_resumed": lambda d: (f"run resumed #{d.get('resume', '?')} · round "
+                              f"{d.get('rounds', 0)}, {d.get('requeued', 0)} re-queued"),
     "scope_decision": lambda d: ("ALLOW" if d.get("allowed") else "DENY")
                                 + f" {d.get('targets') or d.get('target', '')}",
     "command_exec": lambda d: f"exec · {str(d.get('cmd', ''))[:70]}",

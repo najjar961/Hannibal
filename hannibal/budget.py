@@ -48,6 +48,19 @@ class Budget:
         with self._lock:
             self.rounds += 1
 
+    def restore(self, rounds: int, tokens: int, commands: int,
+                elapsed: float) -> None:
+        """Carry over what an interrupted run already spent (resume).
+
+        Elapsed is *active* time: the clock is set back by what was used, so
+        downtime between the crash and the resume doesn't count — but nothing
+        already spent is forgiven either."""
+        with self._lock:
+            self.rounds = max(0, int(rounds))
+            self.tokens = max(0, int(tokens))
+            self.commands = max(0, int(commands))
+            self._start = time.time() - max(0.0, float(elapsed))
+
     def trip(self, reason: str = "manual kill switch") -> None:
         with self._lock:
             self._tripped = reason

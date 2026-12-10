@@ -22,6 +22,9 @@ Examples
   # watch a run live in the browser (read-only dashboard):
   hannibal serve hannibal_run
 
+  # PC rebooted mid-run? pick it up where it stopped:
+  hannibal resume hannibal_run          (add --execute if it was a live run)
+
   # chain findings into cross-host attack paths:
   hannibal paths hannibal_run
 
@@ -411,6 +414,77 @@ def cmd_notify_test(a: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_resume(a: argparse.Namespace) -> int:
+    """Pick up a run that crashed, was interrupted, or died with the machine."""
+    from . import runstate
+    try:
+        state = runstate.load(a.path)
+    except (ValueError, OSError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    status = state.get("status")
+    if status == runstate.FINISHED:
+        print(f"error: the run in {a.path!r} already finished — nothing to "
+              "resume. Start a new run (or `hannibal retest`).", file=sys.stderr)
+        return 2
+    owner = runstate.lock_owner(a.path)
+    if owner is not None:
+        print(f"error: the run in {a.path!r} is still active (pid {owner}). "
+              "Stop it before resuming.", file=sys.stderr)
+        return 2
+
+    # evidence first: the audit chain must verify before anything runs again
+    audit_path = os.path.join(a.path, "audit.log")
+    if os.path.exists(audit_path):
+        ok, msg, _ = AuditLog.verify(audit_path,
+                                     key=os.environ.get("HANNIBAL_AUDIT_KEY"))
+        if not ok:
+            print(f"error: audit log failed verification ({msg}) — refusing to "
+                  "resume on top of a tampered or truncated log", file=sys.stderr)
+            return 2
+
+    saved = state.get("config") or {}
+    if saved.get("execute") and not a.execute:
+        print("error: this was a LIVE run (--execute). Re-run the resume with "
+              "--execute to confirm real tools should run again.", file=sys.stderr)
+        return 2
+    try:
+        cfg = runstate.restore_config(
+            state, a.path,
+            execute=True if a.execute else None,
+            backend=a.backend, model=a.model, base_url=a.base_url,
+            api_key=a.api_key or None, workers=a.workers,
+            notify=True if a.notify else None, notify_min=a.notify_min)
+    except (ValueError, TypeError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    if cfg.notify:
+        from .notify import preflight as _notify_preflight
+        err = _notify_preflight()
+        if err:
+            print(f"error: {err}", file=sys.stderr)
+            return 2
+    if cfg.execute and cfg.sandbox:
+        from .sandbox import Sandbox
+        err = Sandbox.from_config(cfg).preflight()
+        if err:
+            print(f"error: {err}", file=sys.stderr)
+            return 2
+
+    p = state.get("progress") or {}
+    print(f"↻ resuming {a.path} — last status: {status}, round "
+          f"{p.get('rounds', 0)}/{cfg.max_rounds}, {p.get('commands', 0)} "
+          f"commands, {p.get('elapsed', 0):.0f}s of {cfg.max_seconds}s used")
+    print(f"  objective: {cfg.objective}")
+    print(f"  scope:     {', '.join(cfg.scope)}")
+    if cfg.execute:
+        print("⚠  EXECUTE mode: real recon tools will run against the scope above.")
+    orch = Orchestrator(cfg)
+    orch.prepare_resume(state)
+    orch.run()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="hannibal", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -585,6 +659,24 @@ def build_parser() -> argparse.ArgumentParser:
     dr.add_argument("--timeout", type=float, default=8.0,
                     help="seconds to wait for the model server (default 8)")
     dr.set_defaults(func=cmd_doctor)
+
+    rs = sub.add_parser("resume",
+                        help="continue a run that crashed, was interrupted or "
+                             "died with the machine")
+    rs.add_argument("path", help="the run's workdir (contains run.json)")
+    rs.add_argument("--execute", action="store_true",
+                    help="required to resume a run that was live (--execute)")
+    rs.add_argument("--backend", default=None, choices=["mock", "ollama", "openai"],
+                    help="override the model backend (default: as saved)")
+    rs.add_argument("--model", default=None)
+    rs.add_argument("--base-url", default=None)
+    rs.add_argument("--api-key", default=default_api_key())
+    rs.add_argument("--workers", type=int, default=None)
+    rs.add_argument("--notify", action="store_true",
+                    help="turn on Telegram pings for the resumed part")
+    rs.add_argument("--notify-min", default=None,
+                    choices=["low", "medium", "high", "critical"])
+    rs.set_defaults(func=cmd_resume)
 
     ns = sub.add_parser("notify-setup",
                         help="walk through Telegram setup / find your chat id")

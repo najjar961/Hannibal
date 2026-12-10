@@ -18,7 +18,7 @@ from __future__ import annotations
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from typing import List
+from typing import List, Optional
 
 from .config import RunConfig
 from .types import CommandSpec, Finding, Plan
@@ -45,7 +45,14 @@ class Orchestrator:
         # a previous run's findings or audit chain (that would short-circuit the
         # Commander on stale state and mix two runs' audit logs).
         if cfg.fresh:
-            for stale in (cfg.db_path, os.path.join(cfg.workdir, "audit.log")):
+            from . import runstate as _rs
+            owner = _rs.lock_owner(cfg.workdir)
+            if owner is not None:
+                # never wipe the findings/audit of a run that's still going
+                raise RuntimeError(f"a run in {cfg.workdir} is still active "
+                                   f"(pid {owner}); use another --workdir")
+            for stale in (cfg.db_path, os.path.join(cfg.workdir, "audit.log"),
+                          _rs.state_path(cfg.workdir)):
                 try:
                     if os.path.exists(stale):
                         os.remove(stale)
@@ -73,6 +80,12 @@ class Orchestrator:
         self.validated_counts = (0, 0)    # (confirmed, total) vuln findings
         self.weaknesses: list = []        # known-weakness leads (advisory)
         self._phase_attempts: dict = {}   # objective goal -> times issued
+        # resume support: the brain's token counter restarts at 0 in a new
+        # process, so budget accounting adds the tokens already spent on top
+        self._token_base = 0
+        self._resume_state: Optional[dict] = None   # set only by prepare_resume
+        self._ckpt: Optional[dict] = None           # last checkpoint written
+        self._requeued = 0
 
     def _note_inconclusive(self, goal: str) -> None:
         """Record a visible note that a recon phase gave up, so the report is
@@ -212,18 +225,87 @@ class Orchestrator:
         self._log(f"  {tag} {spec.binary} {' '.join(spec.targets)} "
                   f"→ {len(findings)} finding(s)")
 
+    def _sync_tokens(self) -> None:
+        self.budget.add_tokens(self._token_base + self.brain.tokens_used()
+                               - self.budget.state().tokens)
+
+    # -- checkpoint / resume -------------------------------------------------
+    def _progress(self) -> dict:
+        st = self.budget.state()
+        return {"rounds": st.rounds, "commands": st.commands,
+                "tokens": st.tokens, "elapsed": st.elapsed,
+                "phase_attempts": dict(self._phase_attempts)}
+
+    def _checkpoint(self, status: str) -> None:
+        from . import runstate
+        try:
+            self._ckpt = runstate.save(self.cfg, status, self._progress(),
+                                       prior=self._ckpt)
+        except OSError as e:          # a full disk must not kill the run itself
+            self._log(f"  (checkpoint not written: {e})")
+
+    def prepare_resume(self, state: dict) -> int:
+        """Load an interrupted run's progress. Call before run().
+
+        Returns how many in-flight tasks were put back on the queue."""
+        p = state.get("progress") or {}
+        self.budget.restore(p.get("rounds", 0), p.get("tokens", 0),
+                            p.get("commands", 0), p.get("elapsed", 0.0))
+        self._token_base = int(p.get("tokens", 0))
+        self._phase_attempts = dict(p.get("phase_attempts") or {})
+        state = dict(state)
+        state["resumes"] = int(state.get("resumes", 0)) + 1
+        self._resume_state = state
+        self._ckpt = state
+        self._requeued = self.store.requeue_interrupted()
+        return self._requeued
+
+    def _drain_queue(self) -> None:
+        """Wraiths run every pending task in parallel until the queue is empty."""
+        with ThreadPoolExecutor(max_workers=self.cfg.workers) as pool:
+            futures = []
+            while True:
+                t = self.store.claim_task()
+                if t is None:
+                    break
+                futures.append(pool.submit(self._run_one, t))
+            for f in futures:
+                f.result()
+
     # -- main loop ----------------------------------------------------------
     def run(self) -> None:
+        from . import runstate
         cfg = self.cfg
-        self.notifier.run_started(cfg.objective, cfg.scope, cfg.execute,
-                                  bool(self.sandbox), cfg.workdir)
+        resuming = self._resume_state is not None
+        if resuming:
+            p = self._resume_state.get("progress") or {}
+            self.notifier.note(
+                f"▶ Hannibal run RESUMED (resume #{self._resume_state['resumes']}) "
+                f"— round {p.get('rounds', 0)}, {p.get('commands', 0)} commands "
+                f"done, {self._requeued} interrupted task(s) re-queued"
+                f"\nworkdir: {cfg.workdir}")
+        else:
+            self.notifier.run_started(cfg.objective, cfg.scope, cfg.execute,
+                                      bool(self.sandbox), cfg.workdir)
+        runstate.acquire_lock(cfg.workdir)
+        self._checkpoint(runstate.RUNNING)
         try:
             self._run()
+        except KeyboardInterrupt as e:
+            self._checkpoint(runstate.INTERRUPTED)
+            self.notifier.run_failed(e)
+            self.notifier.close()
+            self._log(f"\ninterrupted — resume with: hannibal resume {cfg.workdir}")
+            raise
         except BaseException as e:
-            # crashed or Ctrl-C'd: say so on the phone, then let it propagate
+            # crashed: keep a resumable checkpoint, say so on the phone, re-raise
+            self._checkpoint(runstate.CRASHED)
+            self._log(f"\ncrashed — resume with: hannibal resume {cfg.workdir}")
             self.notifier.run_failed(e)
             self.notifier.close()
             raise
+        finally:
+            runstate.release_lock(cfg.workdir)
         self.notifier.close()
         if self.notifier.enabled:
             self.audit.record("notifications", sent=self.notifier.sent,
@@ -232,11 +314,27 @@ class Orchestrator:
 
     def _run(self) -> None:
         cfg = self.cfg
-        self.audit.record("run_start", objective=cfg.objective, scope=cfg.scope,
-                          backend=cfg.backend, execute=cfg.execute,
-                          sandbox=(self.sandbox.resolved_runtime()
-                                   if self.sandbox else None))
-        self._log(f"\n⚔  HANNIBAL — {cfg.summary()}\n" + "─" * 60)
+        if self._resume_state is not None:
+            p = self._resume_state.get("progress") or {}
+            self.audit.record("run_resumed", resume=self._resume_state["resumes"],
+                              rounds=p.get("rounds", 0),
+                              commands=p.get("commands", 0),
+                              requeued=self._requeued, backend=cfg.backend,
+                              sandbox=(self.sandbox.resolved_runtime()
+                                       if self.sandbox else None))
+            self._log(f"\n⚔  HANNIBAL — RESUMING {cfg.workdir} at round "
+                      f"{p.get('rounds', 0)} ({self._requeued} interrupted "
+                      f"task(s) re-queued)\n   {cfg.summary()}\n" + "─" * 60)
+            # finish the round that was cut off before planning the next one
+            if self.store.pending_count():
+                self._drain_queue()
+                self._checkpoint("running")
+        else:
+            self.audit.record("run_start", objective=cfg.objective, scope=cfg.scope,
+                              backend=cfg.backend, execute=cfg.execute,
+                              sandbox=(self.sandbox.resolved_runtime()
+                                       if self.sandbox else None))
+            self._log(f"\n⚔  HANNIBAL — {cfg.summary()}\n" + "─" * 60)
 
         while True:
             stop = self.budget.check()
@@ -248,7 +346,7 @@ class Orchestrator:
             findings = self.store.all_findings()
 
             plan = self.brain.plan(cfg.objective, findings)
-            self.budget.add_tokens(self.brain.tokens_used() - self.budget.state().tokens)
+            self._sync_tokens()
 
             # coverage guard: the recon-depth floor holds every round, not only
             # when the model says 'done' — a model can also skip a phase while
@@ -293,7 +391,7 @@ class Orchestrator:
             for obj in live_objs:
                 self._log(f"  General ▸ {obj.goal}")
                 specs.extend(self.brain.decompose(obj.goal, findings, cfg.scope))
-            self.budget.add_tokens(self.brain.tokens_used() - self.budget.state().tokens)
+            self._sync_tokens()
 
             task_ids = [self.store.add_task(rnd, s) for s in specs]
             for tid, s in zip(task_ids, specs):
@@ -301,15 +399,9 @@ class Orchestrator:
                                   cmd=s.as_cmdline())
 
             # wraiths run in parallel
-            with ThreadPoolExecutor(max_workers=cfg.workers) as pool:
-                futures = []
-                while True:
-                    t = self.store.claim_task()
-                    if t is None:
-                        break
-                    futures.append(pool.submit(self._run_one, t))
-                for f in futures:
-                    f.result()
+            self._checkpoint("running")      # tasks queued: resumable from here
+            self._drain_queue()
+            self._checkpoint("running")
 
         self._finish()
 
@@ -404,6 +496,7 @@ class Orchestrator:
         self._log(f"graph → {gpath}")
         self._log(f"audit → {os.path.join(self.cfg.workdir, 'audit.log')} "
                   f"(verify with: hannibal verify-audit {self.cfg.workdir})")
+        self._checkpoint("finished")
         if self.notifier.enabled:
             final = self.store.all_findings()
             held = sum(1 for f in final if (f.data or {}).get("status")
