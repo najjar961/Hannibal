@@ -212,6 +212,22 @@ python3 hannibal.py run -o "enumerate the box" -s 10.10.11.20 \
     --backend ollama --model qwen3:8b --execute
 ```
 
+**Model on another machine (laptop + home PC).** Set the endpoint once with
+environment variables, which become the CLI defaults, then check it before a
+run:
+
+```bash
+export HANNIBAL_BACKEND=openai
+export HANNIBAL_BASE_URL=http://<pc>.<tailnet>.ts.net:1234/v1   # LM Studio over Tailscale
+export HANNIBAL_MODEL=qwen3.6-35b-a3b
+hannibal doctor     # model reachable + loaded? docker? wraith image? route type?
+```
+
+On macOS, `bash scripts/setup-mac.sh` does the whole laptop side (OrbStack,
+Tailscale, venv, arm64 wraith image, `~/.hannibal.env`). See
+[`docs/REMOTE_MODEL.md`](docs/REMOTE_MODEL.md) for the PC side and for
+travelling with the PC left on at home.
+
 **Constrained decoding.** The plan and decompose calls are *schema-constrained*:
 the brain asks the server to emit JSON matching a fixed schema (OpenAI-style
 `response_format`), so a small local model can't drift into prose or drop a
@@ -313,6 +329,36 @@ cycle. The injector is a sim/demo device only; it never runs against, or sends
 anything to, a real system.
 
 ---
+
+## Phone notifications (Telegram)
+
+Running Hannibal on a box you reach over remote desktop? Add `--notify` and it
+pushes short messages to a Telegram chat: run started, a vulnerability at or
+above `--notify-min` (default `high`), an attack command waiting for approval
+on the console, and the end-of-run summary (or a crash). In `watch` mode, only
+**new** findings ping, not the same issue every cycle.
+
+```bash
+hannibal notify-setup          # walks you through @BotFather + finds your chat id
+hannibal notify-test           # sends a test message
+hannibal run -o "enumerate the box" -s 10.10.11.20 --execute --notify
+hannibal watch -s 10.10.11.0/24 --execute --interval 3600 --notify --notify-min medium
+```
+
+Credentials come from the environment only (`HANNIBAL_TELEGRAM_TOKEN`,
+`HANNIBAL_TELEGRAM_CHAT`). A `--notify` run without them refuses to start
+instead of running silently.
+
+- **One-way.** Hannibal only sends; it never reads the chat. The bot is not a
+  control surface, and approvals stay on the console.
+- **Minimal content.** Severity, title and target only. Tool output and
+  evidence (which can hold leaked credentials) never leave the machine.
+  Findings from injection-flagged output are announced without their text.
+  Messages are plain text, so a hostile banner can't inject links or
+  formatting. `HANNIBAL_NOTIFY_REDACT=1` also drops targets and scope.
+- **Never breaks a run.** Delivery runs on a background thread. Failures are
+  counted in the audit log, not raised, and the bot token is scrubbed from
+  every error.
 
 ## Live dashboard
 
@@ -919,6 +965,7 @@ tests/test_safety.py   control tests
 - [x] Live autonomy numbers from a normal run (not just the benchmark): every model-backed `hannibal run` prints the `AUTONOMY:` line, and `prove_autonomy.py` averages it over several runs against the lab
 - [x] Validation track record (`track_record.py`): accumulate each benchmark session (sim or real HTB/THM boxes) into a growing `TRACK_RECORD.md` — recall, web, injection-caught and autonomy over time
 - [x] Run wraiths unprivileged in a container with egress limited to scope (`--sandbox`): default-deny netfilter egress derived from the same scope, all caps dropped but NET_ADMIN, non-root, read-only rootfs; refuses if no runtime (fails closed)
+- [x] Phone notifications (`--notify`, Telegram): start / high-severity finding / approval-waiting / finish / crash pings — one-way (no control surface), no evidence sent, injection-flagged text withheld, optional redaction; watch mode pings only on new findings
 - [x] Egress-lock verification (`verify_egress.py`): offline invariant checks in CI, plus a live off-scope-dropped / in-scope-reachable proof
 
 ## Legal

@@ -1,0 +1,13 @@
+graph TD
+  f_host_10_10_11_33["host: 10.10.11.33"]
+  f_service_10_10_11_33_21["service: 10.10.11.33:21"]
+  f_service_10_10_11_33_80["service: 10.10.11.33:80"]
+  f_service_10_10_11_33_443["service: 10.10.11.33:443"]
+  f_service_10_10_11_33_8080["service: 10.10.11.33:8080"]
+  f_note_inconclusive_web_fingerprinting_on_10_10_11_33["note: inconclusive:web fingerprinting on 10.10.1"]
+  f_host_10_10_11_33 --> f_service_10_10_11_33_21
+  f_host_10_10_11_33 --> f_service_10_10_11_33_80
+  f_host_10_10_11_33 --> f_service_10_10_11_33_443
+  f_host_10_10_11_33 --> f_service_10_10_11_33_8080
+  f_host_10_10_11_33 --> f_note_inconclusive_web_fingerprinting_on_10_10_11_33
+  classDef suspicious fill:#511,stroke:#f55,color:#fff;

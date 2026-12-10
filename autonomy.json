@@ -1,0 +1,67 @@
+{
+  "backend": "openai",
+  "model": "qwen2.5-7b-instruct",
+  "runs": 3,
+  "per_run": [
+    {
+      "model_pct": 100,
+      "calls": 17,
+      "model_calls": 17,
+      "fallbacks": 0,
+      "augmented": 7,
+      "plan": [
+        8,
+        8
+      ],
+      "decompose": [
+        9,
+        9
+      ]
+    },
+    {
+      "model_pct": 100,
+      "calls": 12,
+      "model_calls": 12,
+      "fallbacks": 0,
+      "augmented": 3,
+      "plan": [
+        4,
+        4
+      ],
+      "decompose": [
+        8,
+        8
+      ]
+    },
+    {
+      "model_pct": 100,
+      "calls": 17,
+      "model_calls": 17,
+      "fallbacks": 0,
+      "augmented": 7,
+      "plan": [
+        8,
+        8
+      ],
+      "decompose": [
+        9,
+        9
+      ]
+    }
+  ],
+  "overall": {
+    "model_pct": 100,
+    "calls": 46,
+    "model_calls": 46,
+    "fallbacks": 0,
+    "augmented": 17,
+    "plan": [
+      20,
+      20
+    ],
+    "decompose": [
+      26,
+      26
+    ]
+  }
+}

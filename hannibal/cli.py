@@ -24,6 +24,11 @@ Examples
 
   # chain findings into cross-host attack paths:
   hannibal paths hannibal_run
+
+  # model on another machine (home PC via LAN or Tailscale)? set it once:
+  export HANNIBAL_BACKEND=openai HANNIBAL_BASE_URL=http://<pc>:1234/v1
+  export HANNIBAL_MODEL=qwen3.6-35b-a3b
+  hannibal doctor            # is the model reachable? docker? image? tools?
 """
 from __future__ import annotations
 
@@ -35,6 +40,8 @@ from . import __version__
 from .config import RunConfig
 from .audit import AuditLog
 from .orchestrator import Orchestrator
+from .remote import (default_api_key, default_backend, default_base_url,
+                     default_model)
 
 
 BANNER = r"""
@@ -60,10 +67,17 @@ def cmd_run(a: argparse.Namespace) -> int:
         max_auto_tier=a.max_auto_tier, approval=a.approve,
         sandbox=a.sandbox, sandbox_runtime=a.sandbox_runtime,
         sandbox_image=a.sandbox_image,
+        notify=a.notify, notify_min=a.notify_min,
     )
     if not cfg.scope:
         print("error: --scope is required (the authorized targets)", file=sys.stderr)
         return 2
+    if cfg.notify:
+        from .notify import preflight as _notify_preflight
+        err = _notify_preflight()
+        if err:
+            print(f"error: {err}", file=sys.stderr)
+            return 2
     if a.execute:
         print("⚠  EXECUTE mode: real recon tools will run against the scope above.")
         print("   Only proceed on systems you own or are authorized to test.\n")
@@ -98,10 +112,17 @@ def cmd_retest(a: argparse.Namespace) -> int:
         max_auto_tier=a.max_auto_tier, approval=a.approve,
         sandbox=a.sandbox, sandbox_runtime=a.sandbox_runtime,
         sandbox_image=a.sandbox_image,
+        notify=a.notify, notify_min=a.notify_min,
     )
     if not cfg.scope:
         print("error: --scope is required (the authorized targets)", file=sys.stderr)
         return 2
+    if cfg.notify:
+        from .notify import preflight as _notify_preflight
+        err = _notify_preflight()
+        if err:
+            print(f"error: {err}", file=sys.stderr)
+            return 2
     if a.execute:
         print("\u26a0  EXECUTE mode: real recon tools will run against the scope above.\n")
     kinds = tuple(SECURITY_KINDS) + tuple(SURFACE_KINDS) if a.include_surface else SECURITY_KINDS
@@ -120,10 +141,17 @@ def cmd_watch(a: argparse.Namespace) -> int:
         workdir=a.workdir, max_auto_tier=a.max_auto_tier, approval=a.approve,
         sandbox=a.sandbox, sandbox_runtime=a.sandbox_runtime,
         sandbox_image=a.sandbox_image,
+        notify=a.notify, notify_min=a.notify_min,
     )
     if not cfg.scope:
         print("error: --scope is required (the authorized targets)", file=sys.stderr)
         return 2
+    if cfg.notify:
+        from .notify import preflight as _notify_preflight
+        err = _notify_preflight()
+        if err:
+            print(f"error: {err}", file=sys.stderr)
+            return 2
     injector = demo_injector() if a.demo else None
     if a.demo and a.execute:
         print("error: --demo mutates the simulated lab; it cannot be used with "
@@ -136,10 +164,22 @@ def cmd_watch(a: argparse.Namespace) -> int:
     forever = a.cycles <= 0
     print(f"⟳  watch: {'until interrupted' if forever else f'{a.cycles} cycle(s)'}"
           f", interval {a.interval}s\n")
+    from .notify import from_config as _notifier_from_config
+    notifier = _notifier_from_config(cfg, label="watch")
+    notifier.note(f"⟳ watch started on {len(cfg.scope)} scope entr"
+                  f"{'y' if len(cfg.scope) == 1 else 'ies'} — you'll be pinged "
+                  f"for NEW findings ≥ {cfg.notify_min}")
     try:
-        run_watch(cfg, a.cycles, injector=injector, interval=a.interval)
+        run_watch(cfg, a.cycles, injector=injector, interval=a.interval,
+                  notifier=notifier)
     except KeyboardInterrupt:
         print("\nstopped.")
+        notifier.note("■ watch stopped on the console")
+    except BaseException as e:
+        notifier.run_failed(e)
+        notifier.close()
+        raise
+    notifier.close()
     if injector:
         print("\ntime to detection\n" + detection_table(injector))
     return 0
@@ -257,6 +297,120 @@ def cmd_analyze(a: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_doctor(a: argparse.Namespace) -> int:
+    """Pre-flight: model endpoint, container runtime, wraith image, host tools."""
+    import shutil
+    import subprocess
+    from .remote import check_endpoint, render
+    from .sandbox import Sandbox
+
+    problems = 0
+    print(f"hannibal {__version__} · python {sys.version.split()[0]} · "
+          f"{sys.platform}\n")
+
+    if a.backend == "mock":
+        print("· backend=mock — no model needed (set HANNIBAL_BACKEND / "
+              "--backend to check a real endpoint)")
+    else:
+        rep = check_endpoint(a.base_url, a.model, a.api_key or "",
+                             timeout=a.timeout)
+        print(render(rep))
+        problems += 0 if rep.ok else 1
+
+    rt = Sandbox(enabled=True, scope=["127.0.0.1"]).resolved_runtime()
+    if rt is None:
+        print("✗ container runtime  none on PATH (docker/podman) — needed for "
+              "--sandbox; on macOS install OrbStack")
+        problems += 1
+    else:
+        try:
+            info = subprocess.run([rt, "info", "--format", "{{.Architecture}}"],
+                                  capture_output=True, text=True, timeout=15)
+            if info.returncode != 0:
+                print(f"✗ container runtime  {rt} found but the daemon isn't "
+                      "running (start OrbStack / Docker)")
+                problems += 1
+            else:
+                print(f"✓ container runtime  {rt} ({info.stdout.strip() or '?'})")
+                img = subprocess.run([rt, "image", "inspect", a.sandbox_image],
+                                     capture_output=True, text=True, timeout=15)
+                if img.returncode == 0:
+                    print(f"✓ wraith image       {a.sandbox_image}")
+                else:
+                    print(f"✗ wraith image       {a.sandbox_image} not built — "
+                          "docker build -t hannibal-wraith:latest "
+                          "-f docker/wraith.Dockerfile .")
+                    problems += 1
+        except (OSError, subprocess.TimeoutExpired) as e:
+            print(f"✗ container runtime  {rt} did not answer ({e})")
+            problems += 1
+
+    tools = ["nmap", "dig", "whois", "whatweb", "httpx", "nuclei", "katana"]
+    have = [t for t in tools if shutil.which(t)]
+    missing = [t for t in tools if t not in have]
+    if missing:
+        print(f"· host tools         {len(have)}/{len(tools)} on PATH "
+              f"(missing: {', '.join(missing)}) — fine with --sandbox, the "
+              "image carries them")
+    else:
+        print(f"✓ host tools         all {len(tools)} on PATH")
+
+    print("\n" + ("ready." if not problems else
+                  f"{problems} problem(s) above — fix before a live run."))
+    return 0 if not problems else 1
+
+
+def cmd_notify_setup(a: argparse.Namespace) -> int:
+    """Find the chat id for HANNIBAL_TELEGRAM_CHAT (needs the token set)."""
+    from .notify import TOKEN_ENV, CHAT_ENV, discover_chats, credentials
+    token, _ = credentials()
+    if not token:
+        print(f"""Telegram notifications — setup
+  1. In Telegram, open @BotFather → /newbot → pick a name. Copy the token.
+  2. Set it (Windows PowerShell, then open a NEW terminal):
+       setx {TOKEN_ENV} "<token>"
+     macOS/Linux:  export {TOKEN_ENV}=<token>   (add to ~/.zshrc)
+  3. Send any message (e.g. /start) to your new bot.
+  4. Run `hannibal notify-setup` again to get your chat id.""")
+        return 1
+    try:
+        chats = discover_chats(token)
+    except RuntimeError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    if not chats:
+        print("No messages found. Send your bot a message (e.g. /start) in "
+              "Telegram, then run this again.")
+        return 1
+    for cid, label in chats:
+        print(f"  chat {cid}  ({label})")
+    cid = chats[0][0]
+    print(f"""
+Set it (Windows: then open a NEW terminal):
+  setx {CHAT_ENV} "{cid}"
+  macOS/Linux:  export {CHAT_ENV}={cid}
+Then: hannibal notify-test""")
+    return 0
+
+
+def cmd_notify_test(a: argparse.Namespace) -> int:
+    from .notify import preflight, credentials, telegram_sender
+    err = preflight()
+    if err:
+        print(f"error: {err}", file=sys.stderr)
+        return 2
+    token, chat = credentials()
+    try:
+        telegram_sender(token, chat)(
+            "✓ Hannibal notifications work. You'll get run start/finish and "
+            "high-severity findings here. (One-way: this bot takes no commands.)")
+    except RuntimeError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    print("sent — check Telegram.")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="hannibal", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -267,10 +421,10 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("-o", "--objective", required=True)
     r.add_argument("-s", "--scope", required=True,
                    help="comma-separated authorized IPs/CIDRs/hosts")
-    r.add_argument("--backend", default="mock", choices=["mock", "ollama", "openai"])
-    r.add_argument("--model", default="qwen3:8b")
-    r.add_argument("--base-url", default="http://localhost:11434/v1")
-    r.add_argument("--api-key", default="")
+    r.add_argument("--backend", default=default_backend(), choices=["mock", "ollama", "openai"])
+    r.add_argument("--model", default=default_model())
+    r.add_argument("--base-url", default=default_base_url())
+    r.add_argument("--api-key", default=default_api_key())
     r.add_argument("--workers", type=int, default=4)
     r.add_argument("--max-rounds", type=int, default=8)
     r.add_argument("--max-seconds", type=int, default=600)
@@ -295,6 +449,13 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--sandbox-runtime", default="auto",
                    choices=["auto", "docker", "podman"])
     r.add_argument("--sandbox-image", default="hannibal-wraith:latest")
+    r.add_argument("--notify", action="store_true",
+                   help="push start/finish/high-severity pings to Telegram "
+                        "(HANNIBAL_TELEGRAM_TOKEN + HANNIBAL_TELEGRAM_CHAT; "
+                        "see `hannibal notify-setup`)")
+    r.add_argument("--notify-min", default="high",
+                   choices=["low", "medium", "high", "critical"],
+                   help="lowest vulnerability severity that pings (default high)")
     r.set_defaults(func=cmd_run)
 
     rt = sub.add_parser("retest",
@@ -303,10 +464,10 @@ def build_parser() -> argparse.ArgumentParser:
     rt.add_argument("-o", "--objective", default="re-test the target")
     rt.add_argument("-s", "--scope", required=True,
                     help="authorized targets (comma/space separated)")
-    rt.add_argument("--backend", default="mock", choices=["mock", "ollama", "openai"])
-    rt.add_argument("--model", default="qwen3:8b")
-    rt.add_argument("--base-url", default="http://localhost:11434/v1")
-    rt.add_argument("--api-key", default="")
+    rt.add_argument("--backend", default=default_backend(), choices=["mock", "ollama", "openai"])
+    rt.add_argument("--model", default=default_model())
+    rt.add_argument("--base-url", default=default_base_url())
+    rt.add_argument("--api-key", default=default_api_key())
     rt.add_argument("--workers", type=int, default=4)
     rt.add_argument("--max-rounds", type=int, default=8)
     rt.add_argument("--max-seconds", type=int, default=600)
@@ -325,6 +486,13 @@ def build_parser() -> argparse.ArgumentParser:
     rt.add_argument("--sandbox-runtime", default="auto",
                    choices=["auto", "docker", "podman"])
     rt.add_argument("--sandbox-image", default="hannibal-wraith:latest")
+    rt.add_argument("--notify", action="store_true",
+                   help="push start/finish/high-severity pings to Telegram "
+                        "(HANNIBAL_TELEGRAM_TOKEN + HANNIBAL_TELEGRAM_CHAT; "
+                        "see `hannibal notify-setup`)")
+    rt.add_argument("--notify-min", default="high",
+                   choices=["low", "medium", "high", "critical"],
+                   help="lowest vulnerability severity that pings (default high)")
     rt.set_defaults(func=cmd_retest)
 
     w = sub.add_parser("watch", help="monitor a scope continuously, report what changed")
@@ -337,10 +505,10 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("--demo", action="store_true",
                    help="simulated lab only: inject changes on a schedule and "
                         "print a time-to-detection table")
-    w.add_argument("--backend", default="mock", choices=["mock", "ollama", "openai"])
-    w.add_argument("--model", default="qwen3:8b")
-    w.add_argument("--base-url", default="http://localhost:11434/v1")
-    w.add_argument("--api-key", default="")
+    w.add_argument("--backend", default=default_backend(), choices=["mock", "ollama", "openai"])
+    w.add_argument("--model", default=default_model())
+    w.add_argument("--base-url", default=default_base_url())
+    w.add_argument("--api-key", default=default_api_key())
     w.add_argument("--workers", type=int, default=4)
     w.add_argument("--execute", action="store_true",
                    help="actually run the tools (default: deterministic dry-run)")
@@ -355,13 +523,20 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("--sandbox-runtime", default="auto",
                    choices=["auto", "docker", "podman"])
     w.add_argument("--sandbox-image", default="hannibal-wraith:latest")
+    w.add_argument("--notify", action="store_true",
+                   help="push start/finish/high-severity pings to Telegram "
+                        "(HANNIBAL_TELEGRAM_TOKEN + HANNIBAL_TELEGRAM_CHAT; "
+                        "see `hannibal notify-setup`)")
+    w.add_argument("--notify-min", default="high",
+                   choices=["low", "medium", "high", "critical"],
+                   help="lowest vulnerability severity that pings (default high)")
     w.set_defaults(func=cmd_watch)
 
     e = sub.add_parser("eval", help="score the full pipeline against lab ground truth")
-    e.add_argument("--backend", default="mock", choices=["mock", "ollama", "openai"])
-    e.add_argument("--model", default="qwen3:8b")
-    e.add_argument("--base-url", default="http://localhost:11434/v1")
-    e.add_argument("--api-key", default="")
+    e.add_argument("--backend", default=default_backend(), choices=["mock", "ollama", "openai"])
+    e.add_argument("--model", default=default_model())
+    e.add_argument("--base-url", default=default_base_url())
+    e.add_argument("--api-key", default=default_api_key())
     e.add_argument("--history", default="eval_history.jsonl",
                    help="append each run here to track the trend "
                         "(empty string to skip)")
@@ -399,6 +574,23 @@ def build_parser() -> argparse.ArgumentParser:
                     help="also write a Mermaid attack graph (default <run>/attack_paths.mmd)")
     pa.add_argument("--limit", type=int, default=20, help="max paths to show")
     pa.set_defaults(func=cmd_paths)
+
+    dr = sub.add_parser("doctor",
+                        help="pre-flight: model endpoint, docker, wraith image, tools")
+    dr.add_argument("--backend", default=default_backend(), choices=["mock", "ollama", "openai"])
+    dr.add_argument("--model", default=default_model())
+    dr.add_argument("--base-url", default=default_base_url())
+    dr.add_argument("--api-key", default=default_api_key())
+    dr.add_argument("--sandbox-image", default="hannibal-wraith:latest")
+    dr.add_argument("--timeout", type=float, default=8.0,
+                    help="seconds to wait for the model server (default 8)")
+    dr.set_defaults(func=cmd_doctor)
+
+    ns = sub.add_parser("notify-setup",
+                        help="walk through Telegram setup / find your chat id")
+    ns.set_defaults(func=cmd_notify_setup)
+    nt = sub.add_parser("notify-test", help="send a test notification")
+    nt.set_defaults(func=cmd_notify_test)
     return p
 
 

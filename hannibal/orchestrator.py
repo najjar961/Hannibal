@@ -64,6 +64,10 @@ class Orchestrator:
                              cfg.max_tokens, cfg.max_commands)
         self.brain: Brain = self._build_brain()
         self.judge = self._build_judge()
+        from .notify import from_config as _notifier_from_config
+        # NullNotifier unless --notify; a misconfiguration fails here, before
+        # any traffic, rather than silently running without the pings
+        self.notifier = _notifier_from_config(cfg)
         self._print_lock = threading.Lock()
         self.stopped_reason = ""
         self.validated_counts = (0, 0)    # (confirmed, total) vuln findings
@@ -83,6 +87,8 @@ class Orchestrator:
         if self.cfg.approval != "prompt":
             return False
         with self._print_lock:   # one question at a time across wraiths
+            self.notifier.approval_needed(tier, spec.binary,
+                                          (spec.targets or ["?"])[0])
             try:
                 ans = input(f"\n  ⚔ approve tier-{tier} "
                             f"({cmd.TIER_NAMES.get(tier, '?')}) command?\n"
@@ -201,12 +207,30 @@ class Orchestrator:
             self.store.add_finding(f)
             self.audit.record("finding", kind=f.kind, target=f.target,
                               summary=f.summary, suspicious=f.suspicious)
+            self.notifier.finding(f)
         tag = "⚑" if sr.suspicious else "✓"
         self._log(f"  {tag} {spec.binary} {' '.join(spec.targets)} "
                   f"→ {len(findings)} finding(s)")
 
     # -- main loop ----------------------------------------------------------
     def run(self) -> None:
+        cfg = self.cfg
+        self.notifier.run_started(cfg.objective, cfg.scope, cfg.execute,
+                                  bool(self.sandbox), cfg.workdir)
+        try:
+            self._run()
+        except BaseException as e:
+            # crashed or Ctrl-C'd: say so on the phone, then let it propagate
+            self.notifier.run_failed(e)
+            self.notifier.close()
+            raise
+        self.notifier.close()
+        if self.notifier.enabled:
+            self.audit.record("notifications", sent=self.notifier.sent,
+                              failed=self.notifier.failed,
+                              suppressed=self.notifier.dropped)
+
+    def _run(self) -> None:
         cfg = self.cfg
         self.audit.record("run_start", objective=cfg.objective, scope=cfg.scope,
                           backend=cfg.backend, execute=cfg.execute,
@@ -306,6 +330,7 @@ class Orchestrator:
                 idor = check_access_control(param_eps, fetch)
                 for f in idor:
                     self.store.add_finding(f)
+                    self.notifier.finding(f)
                 self.audit.record("access_control_test",
                                   tested=len(param_eps), findings=len(idor))
                 if idor:
@@ -379,4 +404,14 @@ class Orchestrator:
         self._log(f"graph → {gpath}")
         self._log(f"audit → {os.path.join(self.cfg.workdir, 'audit.log')} "
                   f"(verify with: hannibal verify-audit {self.cfg.workdir})")
+        if self.notifier.enabled:
+            final = self.store.all_findings()
+            held = sum(1 for f in final if (f.data or {}).get("status")
+                       == "awaiting_approval")
+            self.notifier.run_finished(
+                self.stopped_reason, state.elapsed, state.rounds, state.commands,
+                counts, [f for f in final if f.kind in ("vuln", "idor")],
+                self.validated_counts, held, len(self.weaknesses),
+                _autonomy.format_line(self.autonomy) if self.autonomy else "",
+                f"report: hannibal report {self.cfg.workdir} --html")
         self.store.close()

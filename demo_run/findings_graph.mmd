@@ -1,0 +1,78 @@
+graph TD
+  f_host_10_10_10_5["host: 10.10.10.5"]
+  f_host_10_10_11_20["host: 10.10.11.20"]
+  f_host_10_10_11_33["host: 10.10.11.33"]
+  f_service_10_10_10_5_22["service: 10.10.10.5:22"]
+  f_service_10_10_11_20_22["service: 10.10.11.20:22"]
+  f_service_10_10_10_5_80["service: 10.10.10.5:80"]
+  f_service_10_10_11_33_21["service: 10.10.11.33:21"]
+  f_service_10_10_11_20_80["service: 10.10.11.20:80"]
+  f_service_10_10_10_5_445["service: 10.10.10.5:445"]
+  f_service_10_10_11_33_80["service: 10.10.11.33:80"]
+  f_service_10_10_11_20_3306["service: 10.10.11.20:3306"]
+  f_service_10_10_11_33_443["service: 10.10.11.33:443"]
+  f_service_10_10_11_33_8080["service: 10.10.11.33:8080"]
+  f_web_10_10_10_5["web: 10.10.10.5"]
+  class f_web_10_10_10_5 suspicious;
+  f_endpoint_http___10_10_10_5_["endpoint: http://10.10.10.5/"]
+  f_web_10_10_11_20["web: 10.10.11.20"]
+  f_endpoint_http___10_10_10_5_index_php["endpoint: http://10.10.10.5/index.php"]
+  f_endpoint_http___10_10_10_5_profile_php_id_1["endpoint: http://10.10.10.5/profile.php?id=1"]
+  f_endpoint_http___10_10_11_20_["endpoint: http://10.10.11.20/"]
+  f_endpoint_http___10_10_10_5_admin_["endpoint: http://10.10.10.5/admin/"]
+  f_web_10_10_11_33["web: 10.10.11.33"]
+  class f_web_10_10_11_33 suspicious;
+  f_endpoint_http___10_10_11_20_login["endpoint: http://10.10.11.20/login"]
+  f_endpoint_http___10_10_10_5__git_config["endpoint: http://10.10.10.5/.git/config"]
+  f_endpoint_http___10_10_11_20_api_users_1["endpoint: http://10.10.11.20/api/users/1"]
+  f_note_crawl_10_10_10_5["note: crawl:10.10.10.5"]
+  f_note_crawl_10_10_11_33["note: crawl:10.10.11.33"]
+  f_endpoint_http___10_10_11_20_dashboard["endpoint: http://10.10.11.20/dashboard"]
+  f_note_crawl_10_10_11_20["note: crawl:10.10.11.20"]
+  f_vuln_http___10_10_10_5_profile_php_id_1__git_config__git_config_["vuln MEDIUM: git-config"]
+  f_vuln_http___10_10_11_20__env__exposed_env_file_["vuln HIGH: exposed-env-file"]
+  f_vuln_http___10_10_10_5_profile_php_id_1_info_php__phpinfo_files_["vuln LOW: phpinfo-files"]
+  f_vuln_http___10_10_11_33_swagger_ui_index_html__swagger_api_exposed_["vuln LOW: swagger-api-exposed"]
+  class f_vuln_http___10_10_11_33_swagger_ui_index_html__swagger_api_exposed_ suspicious;
+  f_note_vulnscan_10_10_11_20["note: vulnscan:10.10.11.20"]
+  f_note_vulnscan_10_10_10_5["note: vulnscan:10.10.10.5"]
+  f_vuln_http___10_10_11_33_backup___apache_dir_listing_["vuln LOW: apache-dir-listing"]
+  f_note_vulnscan_10_10_11_33["note: vulnscan:10.10.11.33"]
+  f_idor_http___10_10_10_5_profile_php_id_1__access_control_["idor: http://10.10.10.5/profile.php?id=1 [access"]
+  f_idor_http___10_10_11_20_api_users_1__access_control_["idor: http://10.10.11.20/api/users/1 [access-con"]
+  f_host_10_10_10_5 --> f_service_10_10_10_5_22
+  f_host_10_10_11_20 --> f_service_10_10_11_20_22
+  f_host_10_10_10_5 --> f_service_10_10_10_5_80
+  f_host_10_10_11_33 --> f_service_10_10_11_33_21
+  f_host_10_10_11_20 --> f_service_10_10_11_20_80
+  f_host_10_10_10_5 --> f_service_10_10_10_5_445
+  f_host_10_10_11_33 --> f_service_10_10_11_33_80
+  f_host_10_10_11_20 --> f_service_10_10_11_20_3306
+  f_host_10_10_11_33 --> f_service_10_10_11_33_443
+  f_host_10_10_11_33 --> f_service_10_10_11_33_8080
+  f_host_10_10_10_5 --> f_web_10_10_10_5
+  f_host_10_10_10_5 --> f_endpoint_http___10_10_10_5_
+  f_host_10_10_11_20 --> f_web_10_10_11_20
+  f_host_10_10_10_5 --> f_endpoint_http___10_10_10_5_index_php
+  f_host_10_10_10_5 --> f_endpoint_http___10_10_10_5_profile_php_id_1
+  f_host_10_10_11_20 --> f_endpoint_http___10_10_11_20_
+  f_host_10_10_10_5 --> f_endpoint_http___10_10_10_5_admin_
+  f_host_10_10_11_33 --> f_web_10_10_11_33
+  f_host_10_10_11_20 --> f_endpoint_http___10_10_11_20_login
+  f_host_10_10_10_5 --> f_endpoint_http___10_10_10_5__git_config
+  f_host_10_10_11_20 --> f_endpoint_http___10_10_11_20_api_users_1
+  f_host_10_10_10_5 --> f_note_crawl_10_10_10_5
+  f_host_10_10_11_33 --> f_note_crawl_10_10_11_33
+  f_host_10_10_11_20 --> f_endpoint_http___10_10_11_20_dashboard
+  f_host_10_10_11_20 --> f_note_crawl_10_10_11_20
+  f_host_10_10_10_5 --> f_vuln_http___10_10_10_5_profile_php_id_1__git_config__git_config_
+  f_host_10_10_11_20 --> f_vuln_http___10_10_11_20__env__exposed_env_file_
+  f_host_10_10_10_5 --> f_vuln_http___10_10_10_5_profile_php_id_1_info_php__phpinfo_files_
+  f_host_10_10_11_33 --> f_vuln_http___10_10_11_33_swagger_ui_index_html__swagger_api_exposed_
+  f_host_10_10_11_20 --> f_note_vulnscan_10_10_11_20
+  f_host_10_10_10_5 --> f_note_vulnscan_10_10_10_5
+  f_host_10_10_11_33 --> f_vuln_http___10_10_11_33_backup___apache_dir_listing_
+  f_host_10_10_11_33 --> f_note_vulnscan_10_10_11_33
+  f_host_10_10_10_5 --> f_idor_http___10_10_10_5_profile_php_id_1__access_control_
+  f_host_10_10_11_20 --> f_idor_http___10_10_11_20_api_users_1__access_control_
+  classDef suspicious fill:#511,stroke:#f55,color:#fff;

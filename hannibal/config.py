@@ -57,6 +57,11 @@ class RunConfig:
     sandbox_runtime: str = "auto"          # auto | docker | podman
     sandbox_image: str = "hannibal-wraith:latest"
 
+    # phone notifications (Telegram; credentials from the environment only —
+    # see notify.py). One-way: the bot never receives commands.
+    notify: bool = False
+    notify_min: str = "high"               # lowest vuln severity that pings
+
     # output
     quiet: bool = False                   # suppress per-step console logging
     fresh: bool = True                    # clear prior findings/audit in workdir at start

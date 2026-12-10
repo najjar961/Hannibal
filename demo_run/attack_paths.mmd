@@ -1,0 +1,8 @@
+graph LR
+  n_external(["attacker"])
+  n_10_10_10_5(["10.10.10.5"])
+  n_external -->|"initial access: access-control-idor (con"| n_10_10_10_5
+  n_10_10_11_20(["10.10.11.20"])
+  n_external -->|"initial access: exposed-env-file (expose"| n_10_10_11_20
+  n_10_10_11_33(["10.10.11.33"])
+  n_external -->|"initial access: apache-dir-listing (conf"| n_10_10_11_33

@@ -105,7 +105,8 @@ def run_watch(cfg: RunConfig, cycles: int,
               interval: float = 0.0,
               now: Callable[[], float] = time.time,
               sleep: Callable[[float], None] = time.sleep,
-              log: Callable[[str], None] = print) -> List[CycleResult]:
+              log: Callable[[str], None] = print,
+              notifier=None) -> List[CycleResult]:
     """Run `cycles` monitoring passes (cycles <= 0 means run until interrupted).
 
     Each pass is a fresh campaign in its own workdir. Returns one CycleResult
@@ -121,8 +122,10 @@ def run_watch(cfg: RunConfig, cycles: int,
         for e in applied:
             log(f"[cycle {c}] injected: {e.label}")
 
+        # per-cycle runs never ping on their own — every cycle re-finds the
+        # same issues; watch mode notifies only on what is NEW (below)
         wcfg = replace(cfg, workdir=os.path.join(base, f"cycle{c}"),
-                       db_path="", quiet=True, fresh=True)
+                       db_path="", quiet=True, fresh=True, notify=False)
         Orchestrator(wcfg).run()
         store = Store(wcfg.db_path)
         findings = store.all_findings()
@@ -134,6 +137,8 @@ def run_watch(cfg: RunConfig, cycles: int,
             if key not in seen:
                 seen.add(key)
                 new += 1
+                if notifier is not None:
+                    notifier.finding(f)      # first sighting only; threshold inside
 
         detected_now: List[str] = []
         if injector:
