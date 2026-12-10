@@ -16,8 +16,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         iptables util-linux ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
-# ProjectDiscovery tools (httpx, nuclei, katana) from a pinned Go toolchain.
-ENV GOBIN=/usr/local/bin GOPATH=/go GOTOOLCHAIN=local
+# ProjectDiscovery tools (httpx, nuclei, katana). The bootstrap Go below is only
+# a starting point: GOTOOLCHAIN=auto lets `go install` fetch whatever newer
+# toolchain each tool's go.mod requires (verified via the Go checksum database),
+# so a tool release that bumps its Go version doesn't break the build.
+ENV GOBIN=/usr/local/bin GOPATH=/go GOTOOLCHAIN=auto
 RUN set -eux; \
     arch="$(dpkg --print-architecture)"; \
     case "$arch" in amd64) goarch=amd64;; arm64) goarch=arm64;; *) goarch="$arch";; esac; \
