@@ -91,7 +91,7 @@ def run_eval(backend: str = "mock", model: str = "qwen3:8b",
     wd = workdir or tempfile.mkdtemp(prefix="hanneval_")
     cfg = RunConfig(
         objective="map and attack the whole lab",
-        scope=["10.10.10.0/24", "10.10.11.0/24"],
+        scope=["10.10.10.0/24", "10.10.11.0/24", "10.10.12.0/24"],
         backend=backend, model=model, base_url=base_url, api_key=api_key or "",
         quiet=True, workdir=wd, max_auto_tier=2,
         db_path=os.path.join(wd, "h.sqlite"))

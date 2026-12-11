@@ -154,7 +154,10 @@ REGISTRY: Dict[str, AllowedCommand] = {
     "nmap": AllowedCommand(
         "nmap", "port/host discovery and safe service detection",
         ArgGrammar(
-            flags={"-sn", "-sV", "-p-", "-Pn", "-T2", "-T3", "-T4", "--open"},
+            flags={"-sn", "-sV", "-p-", "-Pn", "-T2", "-T3", "-T4", "--open",
+                   # host-discovery probe types + DNS control: benign, let the
+                   # model choose its discovery method instead of blocking it
+                   "-PE", "-PP", "-PM", "-PR", "-n"},
             value_flags={"-p": _ports, "--min-rate": _int_between(1, 100_000),
                          "--top-ports": _int_between(1, 65535),
                          "--script": _scripts, "-oX": _stdout_only},

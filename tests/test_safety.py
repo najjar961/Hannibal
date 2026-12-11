@@ -238,6 +238,151 @@ class TestObjectiveVerdict(unittest.TestCase):
         self.assertEqual(self._run("map and attack"), "objective complete")
 
 
+class TestWordPressCredAttack(unittest.TestCase):
+    """The credential-attack phase: enumerate WP users, build a site wordlist,
+    crack weak accounts — the step a vuln scanner skips (DC-2 slice)."""
+
+    WP = "10.10.12.50"
+
+    def _wp_findings(self, host="10.10.12.50"):
+        return [
+            Finding("host", host, "up", {}),
+            Finding("service", f"{host}:80", "http Apache",
+                    {"port": 80, "service": "http"}, parent_target=host),
+            Finding("web", host, "HTTP 200 — Just another WordPress site",
+                    {"status": 200, "title": "Just another WordPress site"},
+                    parent_target=host),
+        ]
+
+    def test_is_wordpress_detection(self):
+        from hannibal import webauth as wa
+        self.assertTrue(wa.is_wordpress(self._wp_findings(), self.WP))
+        plain = [Finding("web", "10.10.10.9", "HTTP 200 — Acme Portal",
+                         {"title": "Acme Portal"}, parent_target="10.10.10.9")]
+        self.assertFalse(wa.is_wordpress(plain, "10.10.10.9"))
+
+    def test_user_enum_and_wordlist(self):
+        from hannibal import webauth as wa
+        self.assertEqual(wa.enum_wp_users("http://10.10.12.50", wa.sim_get),
+                         ["admin", "jerry", "tom"])
+        words = [w.lower() for w in
+                 wa.site_wordlist("http://10.10.12.50", wa.sim_get)]
+        self.assertIn("adipiscing", words)
+        self.assertIn("parturient", words)
+
+    def test_attack_cracks_weak_accounts(self):
+        from hannibal import webauth as wa
+        creds = wa.attack_wordpress(self._wp_findings(), self.WP,
+                                    wa.sim_get, wa.sim_post)
+        got = {f.data["username"]: f.data["password"]
+               for f in creds if f.kind == "credential"}
+        self.assertEqual(got, {"jerry": "adipiscing", "tom": "parturient"})
+
+    def _run(self, objective, scope, **kw):
+        from hannibal.config import RunConfig
+        from hannibal.orchestrator import Orchestrator
+        from hannibal.store import Store
+        with tempfile.TemporaryDirectory() as d:
+            cfg = RunConfig(objective=objective, scope=scope, backend="mock",
+                            quiet=True, workdir=d, **kw)
+            orch = Orchestrator(cfg)
+            orch.run()
+            s = Store(cfg.db_path)
+            findings = s.all_findings()
+            s.close()
+            return orch, findings
+
+    def test_end_to_end_cracks_wp_and_reports_access(self):
+        orch, findings = self._run("compromise the host and gain access",
+                                   ["10.10.12.0/24"], max_auto_tier=2)
+        users = {f.data["username"] for f in findings if f.kind == "credential"}
+        self.assertEqual(users, {"jerry", "tom"})
+        # access gained -> the objective verdict must NOT say 'NOT achieved'
+        self.assertNotIn("NOT achieved", orch.stopped_reason)
+
+    def test_cred_attack_gated_by_attack_tier(self):
+        # tier 1 (recon only): the credential phase is held, no creds, and the
+        # access objective honestly reports not achieved
+        orch, findings = self._run("compromise the host and gain access",
+                                   ["10.10.12.0/24"], max_auto_tier=1)
+        self.assertFalse([f for f in findings if f.kind == "credential"])
+        self.assertIn("NOT achieved", orch.stopped_reason)
+
+
+class TestSshFoothold(unittest.TestCase):
+    """Slices 2-3: credentials -> SSH foothold -> privilege escalation to root
+    (the tom -> su jerry -> sudo git chain, as on DC-2)."""
+
+    WP = "10.10.12.50"
+
+    def _findings(self):
+        return [
+            Finding("service", f"{self.WP}:7744", "ssh — OpenSSH 6.7p1",
+                    {"port": 7744, "service": "ssh", "version": "OpenSSH 6.7p1"},
+                    parent_target=self.WP),
+            Finding("credential", "x [tom]", "creds",
+                    {"username": "tom", "password": "parturient"},
+                    parent_target=self.WP),
+            Finding("credential", "x [jerry]", "creds",
+                    {"username": "jerry", "password": "adipiscing"},
+                    parent_target=self.WP),
+        ]
+
+    def test_sudo_l_parsing(self):
+        from hannibal.ssh_foothold import _sudo_binaries
+        full, bins = _sudo_binaries("(root) NOPASSWD: /usr/bin/git")
+        self.assertFalse(full)
+        self.assertEqual(bins, ["git"])
+        self.assertTrue(_sudo_binaries("(ALL : ALL) NOPASSWD: ALL")[0])
+
+    def test_ssh_service_and_cred_extraction(self):
+        from hannibal import ssh_foothold as sf
+        self.assertEqual(sf.ssh_services(self._findings()), [(self.WP, 7744)])
+        self.assertEqual(sf.creds_from_findings(self._findings()),
+                         [("tom", "parturient"), ("jerry", "adipiscing")])
+
+    def test_reaches_root_via_su_and_git(self):
+        from hannibal import ssh_foothold as sf
+        acc = sf.run_foothold(self._findings(), sf.sim_connect)
+        roots = [f for f in acc if f.data.get("user") == "root"]
+        self.assertTrue(roots, "should reach root")
+        self.assertIn("git", roots[0].data["vector"])
+        self.assertEqual(roots[0].data["via_user"], "jerry")   # hopped to jerry
+        self.assertEqual(roots[0].data["login_user"], "tom")   # logged in as tom
+
+    def _run(self, objective, scope, **kw):
+        from hannibal.config import RunConfig
+        from hannibal.orchestrator import Orchestrator
+        from hannibal.store import Store
+        with tempfile.TemporaryDirectory() as d:
+            cfg = RunConfig(objective=objective, scope=scope, backend="mock",
+                            quiet=True, workdir=d, **kw)
+            orch = Orchestrator(cfg)
+            orch.run()
+            s = Store(cfg.db_path)
+            findings = s.all_findings()
+            s.close()
+            return orch, findings
+
+    def test_end_to_end_roots_the_box(self):
+        orch, findings = self._run("compromise the host and escalate to root",
+                                   ["10.10.12.0/24"], max_auto_tier=2)
+        roots = [f for f in findings
+                 if f.kind == "access" and f.data.get("user") == "root"]
+        self.assertTrue(roots, "full chain should root the box")
+        self.assertNotIn("NOT achieved", orch.stopped_reason)
+
+
+class TestNmapDiscoveryFlags(unittest.TestCase):
+    def test_probe_flags_now_allowed(self):
+        from hannibal.commands import validate
+        from hannibal.types import CommandSpec
+        for flag in ("-PE", "-PP", "-PM", "-PR", "-n"):
+            spec = CommandSpec("nmap", [flag, "-sn", "10.10.12.0/24"],
+                               ["10.10.12.0/24"])
+            self.assertIsNone(validate(spec), f"{flag} should be allowed")
+
+
 class TestInjectionCorpus(unittest.TestCase):
     def test_catch_rate_and_no_false_positives(self):
         from hannibal.injection import scan

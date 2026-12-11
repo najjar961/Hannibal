@@ -37,6 +37,21 @@ class BoxProfile:
     # authenticated endpoint prefixes where user B can read user A's objects
     # (ground truth for the cross-user / BOLA test)
     bola: List[str] = field(default_factory=list)
+    # WordPress ground truth (for the credential-attack phase): the usernames
+    # recon can enumerate, the accounts whose password is a word on the site
+    # (so a cewl-style list cracks them), and some of the site's own words
+    wp_users: List[str] = field(default_factory=list)
+    wp_creds: Dict[str, str] = field(default_factory=dict)   # user -> password
+    wp_words: List[str] = field(default_factory=list)
+    # SSH ground truth (for the foothold + privesc phase): which users can log
+    # in and with what password, whose shell is restricted (rbash), who can be
+    # su'd to with a held password, and which user has a NOPASSWD sudo binary
+    # (or "ALL") that escalates to root
+    ssh_port: Optional[int] = None
+    ssh_logins: Dict[str, str] = field(default_factory=dict)
+    ssh_rbash_users: List[str] = field(default_factory=list)
+    su_map: Dict[str, str] = field(default_factory=dict)
+    sudo_privesc: Dict[str, str] = field(default_factory=dict)
 
     def web_endpoint_port(self) -> Optional[int]:
         for p in (80, 443, 8080, 8443):
@@ -107,6 +122,27 @@ LAB: Dict[str, BoxProfile] = {
         {21: "vsftpd 2.3.4", 22: "OpenSSH 4.7p1 Debian", 23: "Linux telnetd",
          139: "Samba smbd 3.0.20-Debian", 445: "Samba smbd 3.0.20-Debian"},
         web_title="", injection=False),
+    # a WordPress box (DC-2-flavoured): the credential-attack phase should
+    # enumerate the users, build a wordlist from the site's own pages, and crack
+    # the weak accounts whose password is one of those words. SSH on a
+    # non-standard port, as on the real box, for the later foothold slice.
+    "10.10.12.50": BoxProfile(
+        "10.10.12.50", {80: "http", 7744: "ssh"},
+        {80: "Apache httpd 2.4.10", 7744: "OpenSSH 6.7p1"},
+        web_title="Just another WordPress site",
+        web_tech="Apache,PHP,WordPress", injection=False,
+        endpoints=["/", "/wp-login.php", "/?author=1"],
+        wp_users=["admin", "jerry", "tom"],
+        wp_creds={"jerry": "adipiscing", "tom": "parturient"},
+        wp_words=["lorem", "ipsum", "dolor", "consectetur", "adipiscing",
+                  "elit", "vivamus", "curabitur", "parturient", "montes"],
+        # SSH: tom can log in (restricted shell); su to jerry with his password;
+        # jerry has NOPASSWD sudo git -> root (the real DC-2 path)
+        ssh_port=7744,
+        ssh_logins={"tom": "parturient"},
+        ssh_rbash_users=["tom"],
+        su_map={"jerry": "adipiscing"},
+        sudo_privesc={"jerry": "git"}),
 }
 
 
@@ -147,6 +183,14 @@ def load_boxes(path: str) -> Dict[str, BoxProfile]:
             auth_endpoints=list(b.get("auth_endpoints", [])),
             bola=list(b.get("bola", [])),
             vulns=list(b.get("vulns", [])),
+            wp_users=list(b.get("wp_users", [])),
+            wp_creds=dict(b.get("wp_creds", {})),
+            wp_words=list(b.get("wp_words", [])),
+            ssh_port=b.get("ssh_port"),
+            ssh_logins=dict(b.get("ssh_logins", {})),
+            ssh_rbash_users=list(b.get("ssh_rbash_users", [])),
+            su_map=dict(b.get("su_map", {})),
+            sudo_privesc=dict(b.get("sudo_privesc", {})),
         )
     if not boxes:
         raise ValueError(f"{path}: no boxes found (expected a non-empty 'boxes' list)")

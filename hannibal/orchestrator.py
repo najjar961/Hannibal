@@ -511,6 +511,91 @@ class Orchestrator:
                 self._log(f"\naccess-control test held — {len(param_eps)} "
                           f"parameterized endpoint(s), attack tier not authorized")
 
+        # WordPress credential test — attack tier. If recon fingerprinted
+        # WordPress, enumerate the users, build a cewl-style wordlist from the
+        # site's own pages, and test logins (scope-bound, capped, rate-limited).
+        # A hit is a real foothold — valid credentials — not a signature match,
+        # and it flips the objective verdict from 'no access' to achieved. Gated
+        # exactly like the IDOR test: held unless the attack tier is authorized.
+        from . import webauth
+        _allf = self.store.all_findings()
+        _cand = {f.parent_target for f in _allf if f.parent_target}
+        _cand |= {f.target for f in _allf if f.kind == "host"}
+        wp_hosts = sorted(h for h in _cand if webauth.is_wordpress(_allf, h))
+        for host in wp_hosts:
+            if self.cfg.max_auto_tier < cmd.TIER_ATTACK:
+                self.audit.record("cred_attack_held", host=host)
+                self._log(f"\nWordPress credential test held on {host} — "
+                          "attack tier not authorized")
+                continue
+            if self.cfg.execute:
+                get = webauth.make_scoped_get(self.scope)
+                post = webauth.make_scoped_post(self.scope)
+                delay = 0.03                 # gentle on a real login endpoint
+            else:
+                get, post, delay = webauth.sim_get, webauth.sim_post, 0.0
+            creds = webauth.attack_wordpress(
+                self.store.all_findings(), host, get, post,
+                scope_ok=lambda u: self.scope.why_out_of_scope(u) is None,
+                delay=delay)
+            for f in creds:
+                self.store.add_finding(f)
+                self.notifier.finding(f)
+            n = sum(1 for f in creds if f.kind == "credential")
+            self.audit.record("cred_attack", host=host, found=n)
+            if n:
+                self._log(f"\nWordPress credential test: {n} valid credential(s) "
+                          f"on {host}")
+            elif creds:
+                self._log(f"\nWordPress credential test on {host}: users "
+                          "enumerated, none cracked from the site wordlist")
+
+        # SSH foothold + privilege escalation — attack tier. Reuse any recovered
+        # credentials against the mapped SSH service(s): log in, escape a
+        # restricted shell, hop to another held user if needed, and try known
+        # NOPASSWD sudo vectors to reach root. Scope-bound, audited, bounded to a
+        # fixed command set. Gated like the other attack-tier work.
+        from . import ssh_foothold
+        _allf2 = self.store.all_findings()
+        if ssh_foothold.ssh_services(_allf2) and ssh_foothold.creds_from_findings(_allf2):
+            if self.cfg.max_auto_tier < cmd.TIER_ATTACK:
+                self.audit.record("foothold_held")
+                self._log("\nSSH foothold test held — attack tier not authorized")
+            else:
+                connect = (ssh_foothold.make_connector() if self.cfg.execute
+                           else ssh_foothold.sim_connect)
+
+                def _ssh_audit(user: str, action: str) -> None:
+                    self.audit.record("ssh_action", user=user, action=action)
+
+                if connect is ssh_foothold._no_paramiko:
+                    self.audit.record("foothold_skipped", reason="no paramiko")
+                    self.store.add_finding(Finding(
+                        "note", "ssh-foothold",
+                        "SSH foothold phase skipped — paramiko not installed "
+                        "(pip install paramiko)",
+                        {"phase": "foothold", "status": "skipped"}))
+                    self._log("\nSSH foothold skipped — paramiko not installed "
+                              "(pip install paramiko)")
+                    access = []
+                else:
+                    access = ssh_foothold.run_foothold(
+                        _allf2, connect, audit=_ssh_audit,
+                        scope_ok=lambda h: self.scope.why_out_of_scope(h) is None)
+                for f in access:
+                    self.store.add_finding(f)
+                    self.notifier.finding(f)
+                rooted = [f for f in access if f.data.get("user") == "root"]
+                self.audit.record("ssh_foothold", footholds=len(access),
+                                  rooted=len(rooted))
+                if rooted:
+                    self._log(f"\nSSH foothold: ROOT on "
+                              f"{rooted[0].data.get('host')} via "
+                              f"{rooted[0].data.get('vector')}")
+                elif access:
+                    self._log(f"\nSSH foothold: {len(access)} access finding(s), "
+                              "no privilege escalation to root")
+
         # did the session survive the run? If not, authenticated coverage is
         # partial — say so instead of letting it look like a clean result
         if self.auth is not None and self.cfg.execute:
