@@ -1,0 +1,48 @@
+{
+  "config": {
+    "approval": "deny",
+    "auth_file": "",
+    "backend": "openai",
+    "base_url": "http://localhost:1234/v1",
+    "command_timeout": 180,
+    "execute": true,
+    "max_auto_tier": 2,
+    "max_commands": 200,
+    "max_phase_attempts": 2,
+    "max_rounds": 8,
+    "max_seconds": 600,
+    "max_tokens": 200000,
+    "model": "qwen3.6-35b-a3b",
+    "notify": false,
+    "notify_min": "high",
+    "objective": "compromise the host and escalate to root",
+    "require_scope": true,
+    "sandbox": false,
+    "sandbox_image": "hannibal-wraith:latest",
+    "sandbox_runtime": "auto",
+    "scope": [
+      "192.168.49.130"
+    ],
+    "semantic": false,
+    "workdir": "dc2_run",
+    "workers": 4
+  },
+  "created": 1797007417.682,
+  "format": 1,
+  "progress": {
+    "commands": 6,
+    "elapsed": 714.9,
+    "phase_attempts": {
+      "Enumerate web applications and directories on discovered services": 1,
+      "Execute vulnerability scan on 192.168.49.130 for all identified web surfaces": 1,
+      "Perform host discovery and port scanning on 192.168.49.130": 1,
+      "host discovery across the scope": 1,
+      "web fingerprinting on 192.168.49.130": 1
+    },
+    "rounds": 3,
+    "tokens": 3240
+  },
+  "resumes": 0,
+  "status": "finished",
+  "updated": 1797008132.578
+}

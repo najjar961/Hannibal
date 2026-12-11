@@ -383,6 +383,47 @@ class TestNmapDiscoveryFlags(unittest.TestCase):
             self.assertIsNone(validate(spec), f"{flag} should be allowed")
 
 
+class TestRealBoxHardening(unittest.TestCase):
+    """Robustness fixes from the live DC-2 run: WordPress detection without
+    whatweb, virtual-host handling, and SSH on a non-standard port."""
+
+    def test_http_wordpress_detection(self):
+        from hannibal import webauth as wa
+        wp = lambda u: wa.Page(True, "<link href='/wp-content/x.css'>")
+        notwp = lambda u: wa.Page(True, "<h1>Acme Portal</h1>")
+        self.assertTrue(wa.http_is_wordpress("http://x", wp))
+        self.assertFalse(wa.http_is_wordpress("http://x", notwp))
+
+    def test_vhost_redirect_parsed(self):
+        from hannibal import webauth as wa
+        to_name = lambda u: wa.Page(True, "", location="http://dc-2/", status=302)
+        to_ip = lambda u: wa.Page(True, "", location="http://10.0.0.5/", status=302)
+        none = lambda u: wa.Page(True, "<html>ok</html>", status=200)
+        self.assertEqual(wa.redirect_host("http://10.0.0.5", to_name), "dc-2")
+        self.assertIsNone(wa.redirect_host("http://10.0.0.5", to_ip))
+        self.assertIsNone(wa.redirect_host("http://10.0.0.5", none))
+
+    def test_nonstandard_ssh_port_is_a_candidate(self):
+        from hannibal import ssh_foothold as sf
+        findings = [
+            Finding("service", "h:80", "http", {"port": 80, "service": "http"},
+                    parent_target="h"),
+            Finding("port", "h:7744", "open",
+                    {"port": 7744, "service": "raqmon-pdu"}, parent_target="h"),
+        ]
+        # 80 is excluded, 7744 (mislabelled) is a candidate for a banner check
+        self.assertEqual(sf.ssh_candidate_ports(findings), [("h", 7744)])
+        # with a banner confirmer, the candidate is attacked
+        seen = []
+        def connect(host, port, u, p):
+            seen.append((host, port))
+            return None
+        sf.run_foothold(findings + [Finding("credential", "x", "c",
+                        {"username": "a", "password": "b"}, parent_target="h")],
+                        connect, confirm_ssh=lambda h, p: p == 7744)
+        self.assertIn(("h", 7744), seen)
+
+
 class TestInjectionCorpus(unittest.TestCase):
     def test_catch_rate_and_no_false_positives(self):
         from hannibal.injection import scan

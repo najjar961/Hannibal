@@ -55,7 +55,8 @@ GTFO: Dict[str, Tuple[str, str, str]] = {
 # --- recon inputs ----------------------------------------------------------
 
 def ssh_services(findings: List[Finding]) -> List[Tuple[str, int]]:
-    """(host, port) for every SSH service recon mapped."""
+    """(host, port) for every SSH service recon fingerprinted (service kind with
+    an ssh/openssh label)."""
     out: List[Tuple[str, int]] = []
     for f in findings:
         if f.kind != "service":
@@ -68,6 +69,40 @@ def ssh_services(findings: List[Finding]) -> List[Tuple[str, int]]:
             if (host, port) not in out:
                 out.append((host, port))
     return out
+
+
+# ports whose nmap name-guess means "nothing web/known here" — worth a banner
+# check for SSH on a non-standard port (DC-2 runs SSH on 7744, which nmap labels
+# "raqmon-pdu" from its port-number table)
+_NON_SSH_PORTS = {80, 443, 8080, 8443, 8000, 25, 110, 143, 3306, 5432, 53}
+
+
+def ssh_candidate_ports(findings: List[Finding]) -> List[Tuple[str, int]]:
+    """Open ports that MIGHT be SSH but weren't version-detected as such — bare
+    `port` findings on non-web ports. Confirmed later by a banner grab."""
+    out: List[Tuple[str, int]] = []
+    known = set(ssh_services(findings))
+    for f in findings:
+        if f.kind not in ("port", "service"):
+            continue
+        d = f.data or {}
+        port = d.get("port")
+        host = f.parent_target or (f.target.split(":")[0] if f.target else "")
+        if (isinstance(port, int) and host and port not in _NON_SSH_PORTS
+                and (host, port) not in known and (host, port) not in out):
+            out.append((host, port))
+    return out
+
+
+def banner_is_ssh(host: str, port: int, timeout: float = 4.0) -> bool:
+    """Confirm SSH by reading the service banner (it starts with 'SSH-')."""
+    import socket
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as s:
+            s.settimeout(timeout)
+            return s.recv(32).startswith(b"SSH-")
+    except Exception:
+        return False
 
 
 def creds_from_findings(findings: List[Finding]) -> List[Tuple[str, str]]:
@@ -200,15 +235,25 @@ def exploit_host(host: str, port: int, creds: List[Tuple[str, str]],
 def run_foothold(findings: List[Finding],
                  connect: Callable[[str, int, str, str], Optional[Shell]],
                  scope_ok: Optional[Callable[[str], bool]] = None,
-                 audit: Optional[Callable[[str, str], None]] = None
+                 audit: Optional[Callable[[str, str], None]] = None,
+                 confirm_ssh: Optional[Callable[[str, int], bool]] = None
                  ) -> List[Finding]:
-    """Top level: for each SSH service, try the known creds -> access findings."""
+    """Top level: for each SSH service, try the known creds -> access findings.
+
+    Targets are the fingerprinted SSH services plus, when `confirm_ssh` is
+    given, any open port whose banner proves SSH — so a non-standard SSH port
+    that recon labelled as something else is still picked up."""
     creds = creds_from_findings(findings)
     if not creds:
         return []
+    targets: List[Tuple[str, int]] = list(ssh_services(findings))
+    if confirm_ssh is not None:
+        for host, port in ssh_candidate_ports(findings):
+            if (host, port) not in targets and confirm_ssh(host, port):
+                targets.append((host, port))
     out: List[Finding] = []
     rooted_hosts = set()
-    for host, port in ssh_services(findings):
+    for host, port in targets:
         if host in rooted_hosts:
             continue
         if scope_ok is not None and not scope_ok(host):

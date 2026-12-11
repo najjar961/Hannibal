@@ -511,33 +511,45 @@ class Orchestrator:
                 self._log(f"\naccess-control test held — {len(param_eps)} "
                           f"parameterized endpoint(s), attack tier not authorized")
 
-        # WordPress credential test — attack tier. If recon fingerprinted
-        # WordPress, enumerate the users, build a cewl-style wordlist from the
-        # site's own pages, and test logins (scope-bound, capped, rate-limited).
-        # A hit is a real foothold — valid credentials — not a signature match,
-        # and it flips the objective verdict from 'no access' to achieved. Gated
-        # exactly like the IDOR test: held unless the attack tier is authorized.
+        # WordPress credential test — attack tier. For any mapped web host,
+        # confirm WordPress (from recon OR by probing the site directly, so it
+        # works without whatweb), handle a name-based virtual-host redirect via a
+        # Host header, then enumerate users, build a cewl-style wordlist and test
+        # logins (scope-bound, capped, rate-limited). A hit is a real foothold —
+        # valid credentials — which flips the objective verdict to achieved.
+        # Gated like the IDOR test: held unless the attack tier is authorized.
         from . import webauth
         _allf = self.store.all_findings()
-        _cand = {f.parent_target for f in _allf if f.parent_target}
-        _cand |= {f.target for f in _allf if f.kind == "host"}
-        wp_hosts = sorted(h for h in _cand if webauth.is_wordpress(_allf, h))
+        # run on every host that exposes a web surface; detection happens inside
+        wp_hosts = sorted({
+            f.parent_target or f.target for f in _allf
+            if (f.kind == "web") or (f.kind in ("port", "service")
+                                     and (f.data or {}).get("port") in
+                                     (80, 443, 8080, 8443, 8000))})
+        wp_hosts = [h for h in wp_hosts if h]
         for host in wp_hosts:
             if self.cfg.max_auto_tier < cmd.TIER_ATTACK:
                 self.audit.record("cred_attack_held", host=host)
                 self._log(f"\nWordPress credential test held on {host} — "
                           "attack tier not authorized")
                 continue
+            base = webauth.web_base(self.store.all_findings(), host)
             if self.cfg.execute:
-                get = webauth.make_scoped_get(self.scope)
-                post = webauth.make_scoped_post(self.scope)
+                # detect a virtual-host redirect (e.g. IP -> http://dc-2/) and
+                # carry that name as a Host header while connecting to the IP
+                vhost = webauth.redirect_host(
+                    base, webauth.make_scoped_get(self.scope))
+                if vhost:
+                    self.audit.record("vhost_detected", host=host, vhost=vhost)
+                get = webauth.make_scoped_get(self.scope, host_header=vhost)
+                post = webauth.make_scoped_post(self.scope, host_header=vhost)
                 delay = 0.03                 # gentle on a real login endpoint
             else:
                 get, post, delay = webauth.sim_get, webauth.sim_post, 0.0
             creds = webauth.attack_wordpress(
                 self.store.all_findings(), host, get, post,
                 scope_ok=lambda u: self.scope.why_out_of_scope(u) is None,
-                delay=delay)
+                delay=delay, base=base)
             for f in creds:
                 self.store.add_finding(f)
                 self.notifier.finding(f)
@@ -557,7 +569,9 @@ class Orchestrator:
         # fixed command set. Gated like the other attack-tier work.
         from . import ssh_foothold
         _allf2 = self.store.all_findings()
-        if ssh_foothold.ssh_services(_allf2) and ssh_foothold.creds_from_findings(_allf2):
+        _has_ssh = bool(ssh_foothold.ssh_services(_allf2)
+                        or ssh_foothold.ssh_candidate_ports(_allf2))
+        if _has_ssh and ssh_foothold.creds_from_findings(_allf2):
             if self.cfg.max_auto_tier < cmd.TIER_ATTACK:
                 self.audit.record("foothold_held")
                 self._log("\nSSH foothold test held — attack tier not authorized")
@@ -579,8 +593,10 @@ class Orchestrator:
                               "(pip install paramiko)")
                     access = []
                 else:
+                    # on a real run, confirm SSH on non-standard ports by banner
+                    confirm = ssh_foothold.banner_is_ssh if self.cfg.execute else None
                     access = ssh_foothold.run_foothold(
-                        _allf2, connect, audit=_ssh_audit,
+                        _allf2, connect, audit=_ssh_audit, confirm_ssh=confirm,
                         scope_ok=lambda h: self.scope.why_out_of_scope(h) is None)
                 for f in access:
                     self.store.add_finding(f)
