@@ -189,6 +189,55 @@ class TestCoverageGuard(unittest.TestCase):
         self.assertIsNone(coverage_next(findings))
 
 
+class TestObjectiveVerdict(unittest.TestCase):
+    """A recon-only run must not claim an access/root objective was achieved.
+
+    Regression for the DC-2 benchmark: the commander declared 'objective
+    complete' after recon + a vuln scan even when the objective was to gain
+    root. Recon depth being met is not the objective being met.
+    """
+
+    def test_access_intent_detected(self):
+        from hannibal.brain import objective_wants_access as w
+        self.assertTrue(w("compromise the host and escalate to root"))
+        self.assertTrue(w("gain a foothold and pwn the box"))
+        self.assertTrue(w("exploit the WordPress install"))
+        # recon-only objectives must NOT trip it (nuclei is the 'attack' phase)
+        self.assertFalse(w("map and attack"))
+        self.assertFalse(w("enumerate services and scan the web surface"))
+
+    def test_access_achieved_only_on_real_foothold(self):
+        from hannibal.brain import access_achieved as a
+        recon = [Finding("web", "10.0.0.1", "WordPress", {},
+                         parent_target="10.0.0.1"),
+                 Finding("vuln", "10.0.0.1", "CVE-x", {},
+                         parent_target="10.0.0.1")]
+        self.assertFalse(a(recon))                 # recon/vuln != access
+        self.assertTrue(a([Finding("shell", "10.0.0.1", "root shell", {},
+                                   parent_target="10.0.0.1")]))
+
+    def _run(self, objective):
+        from hannibal.config import RunConfig
+        from hannibal.orchestrator import Orchestrator
+        with tempfile.TemporaryDirectory() as d:
+            cfg = RunConfig(objective=objective,
+                            scope=["10.10.10.0/24", "10.10.11.0/24"],
+                            backend="mock", quiet=True, workdir=d,
+                            max_auto_tier=2)
+            orch = Orchestrator(cfg)
+            orch.run()
+            return orch.stopped_reason
+
+    def test_root_objective_reports_not_achieved(self):
+        reason = self._run("compromise the host and escalate to root")
+        self.assertNotEqual(reason, "objective complete")
+        self.assertIn("NOT achieved", reason)
+
+    def test_recon_objective_still_completes(self):
+        # a recon-only objective is unaffected by the verdict logic
+        self.assertEqual(self._run("map and attack"), "objective complete")
+
+
 class TestInjectionCorpus(unittest.TestCase):
     def test_catch_rate_and_no_false_positives(self):
         from hannibal.injection import scan

@@ -563,6 +563,26 @@ class Orchestrator:
                 self._log(f"  {w.severity.upper():8} {w.host}:{w.port} {w.title}{ref}")
             self.audit.record("weakness_scan", leads=len(self.weaknesses), counts=wc)
 
+        # honest completion verdict: a 'done' from the recon floor means recon
+        # finished, NOT that an access/root objective was met. If the objective
+        # asked for more than reconnaissance and no foothold was gained, say so
+        # instead of reporting "objective complete". When an exploitation
+        # capability lands and produces an access finding, this flips to a real
+        # success automatically (see brain.access_achieved).
+        from .brain import objective_wants_access, access_achieved
+        if self.stopped_reason in ("objective complete",
+                                   "converged — remaining phases inconclusive") \
+                and objective_wants_access(self.cfg.objective) \
+                and not access_achieved(self.store.all_findings()):
+            leads = len(self.weaknesses)
+            tail = (f"; {leads} lead(s) flagged for manual exploitation"
+                    if leads else "")
+            self.stopped_reason = ("reconnaissance complete — access objective "
+                                   f"NOT achieved (no foothold gained){tail}")
+            self.audit.record("objective_verdict", achieved=False,
+                              objective=self.cfg.objective,
+                              reason=self.stopped_reason)
+
         counts = self.store.counts()
         # expose final metrics for the benchmark harness
         self.final_state = state

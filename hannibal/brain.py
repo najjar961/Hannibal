@@ -326,6 +326,43 @@ def enforce_coverage(plan: Plan, findings: List[Finding]):
     return plan, None
 
 
+# ---------------------------------------------------------------------------
+# Completion semantics — does a 'done' actually mean the OBJECTIVE was met?
+#
+# The coverage floor above guarantees recon DEPTH, but its notion of "done"
+# ends at a vuln scan. For an objective that asks for more than reconnaissance
+# — gaining access, code execution, privilege escalation — finishing recon is
+# NOT finishing the objective. These two helpers let the orchestrator report an
+# honest verdict instead of calling a recon-only run "objective complete".
+# ---------------------------------------------------------------------------
+_EXPLOIT_INTENT = re.compile(
+    r"\b(compromis\w*|exploit\w*|foothold|shell|root|privilege|priv[\s-]?esc\w*|"
+    r"escalat\w*|gain\s+access|get\s+access|take\s?over|takeover|pwn\w*|breach\w*|"
+    r"lateral|post[\s-]?exploit\w*)\b", re.I)
+
+
+def objective_wants_access(objective: str) -> bool:
+    """True if the objective asks for more than reconnaissance — actually
+    gaining access, code execution or privilege escalation (not just mapping
+    and scanning the attack surface)."""
+    return bool(_EXPLOIT_INTENT.search(objective or ""))
+
+
+# finding kinds that represent real access / post-exploitation success. Today's
+# recon tools (nmap, whatweb, katana, nuclei) never produce these; an actual
+# exploitation capability (credential attack, exploit execution, a landed shell)
+# would. Until one does, an access-seeking objective correctly resolves to
+# 'not achieved' — which is the honest result, not a bug.
+_ACCESS_KINDS = {"access", "foothold", "shell", "session", "credential",
+                 "cred", "loot"}
+
+
+def access_achieved(findings: List[Finding]) -> bool:
+    """Did the run actually gain access (a foothold/shell/credential), as
+    opposed to only mapping and scanning the target?"""
+    return any(f.kind in _ACCESS_KINDS for f in findings)
+
+
 def _phase_satisfied(goal: str, specs: List[CommandSpec]) -> bool:
     """Do these commands actually advance the phase the objective names?
 
