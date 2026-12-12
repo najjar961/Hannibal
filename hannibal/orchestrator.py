@@ -533,23 +533,47 @@ class Orchestrator:
                 self._log(f"\nWordPress credential test held on {host} — "
                           "attack tier not authorized")
                 continue
+            # web_base pins to the in-scope IP (never a hostname); a vhost (if
+            # any) rides as a Host header so we never connect to an out-of-scope
+            # or unresolvable name
             base = webauth.web_base(self.store.all_findings(), host)
             if self.cfg.execute:
-                # detect a virtual-host redirect (e.g. IP -> http://dc-2/) and
-                # carry that name as a Host header while connecting to the IP
-                vhost = webauth.redirect_host(
-                    base, webauth.make_scoped_get(self.scope))
+                # detect a virtual-host redirect (e.g. IP -> http://dc-2/): from
+                # a live probe, falling back to what recon already recorded so it
+                # survives a slow/timed-out probe
+                vhost = (webauth.redirect_host(
+                            base, webauth.make_scoped_get(self.scope, timeout=12))
+                         or webauth.vhost_from_findings(
+                            self.store.all_findings(), host))
                 if vhost:
                     self.audit.record("vhost_detected", host=host, vhost=vhost)
-                get = webauth.make_scoped_get(self.scope, host_header=vhost)
-                post = webauth.make_scoped_post(self.scope, host_header=vhost)
-                delay = 0.03                 # gentle on a real login endpoint
+                get = webauth.make_scoped_get(self.scope, host_header=vhost,
+                                              timeout=12)
+                post = webauth.make_scoped_post(self.scope, host_header=vhost,
+                                                timeout=12)
+                delay = 0.0                  # own lab box — no need to throttle
             else:
                 get, post, delay = webauth.sim_get, webauth.sim_post, 0.0
+            def _dump_wl(users, words, _h=host):
+                try:
+                    import os
+                    d = os.path.join(self.cfg.workdir, "wp_debug")
+                    os.makedirs(d, exist_ok=True)
+                    with open(os.path.join(d, f"{_h}_users.txt"), "w",
+                              encoding="utf-8") as fh:
+                        fh.write("\n".join(users))
+                    with open(os.path.join(d, f"{_h}_wordlist.txt"), "w",
+                              encoding="utf-8") as fh:
+                        fh.write("\n".join(words))
+                except Exception:
+                    pass
+
             creds = webauth.attack_wordpress(
                 self.store.all_findings(), host, get, post,
                 scope_ok=lambda u: self.scope.why_out_of_scope(u) is None,
-                delay=delay, base=base)
+                delay=delay, base=base, word_cap=2000, max_attempts=20000,
+                vhost=vhost if self.cfg.execute else None,
+                on_build=_dump_wl if self.cfg.execute else None)
             for f in creds:
                 self.store.add_finding(f)
                 self.notifier.finding(f)
@@ -670,16 +694,27 @@ class Orchestrator:
         # instead of reporting "objective complete". When an exploitation
         # capability lands and produces an access finding, this flips to a real
         # success automatically (see brain.access_achieved).
-        from .brain import objective_wants_access, access_achieved
-        if self.stopped_reason in ("objective complete",
-                                   "converged — remaining phases inconclusive") \
-                and objective_wants_access(self.cfg.objective) \
-                and not access_achieved(self.store.all_findings()):
+        from .brain import (objective_wants_access, access_achieved,
+                             objective_wants_root, root_achieved)
+        _allv = self.store.all_findings()
+        _completeish = self.stopped_reason in (
+            "objective complete", "converged — remaining phases inconclusive")
+        if _completeish and objective_wants_access(self.cfg.objective) \
+                and not access_achieved(_allv):
             leads = len(self.weaknesses)
             tail = (f"; {leads} lead(s) flagged for manual exploitation"
                     if leads else "")
             self.stopped_reason = ("reconnaissance complete — access objective "
                                    f"NOT achieved (no foothold gained){tail}")
+            self.audit.record("objective_verdict", achieved=False,
+                              objective=self.cfg.objective,
+                              reason=self.stopped_reason)
+        elif _completeish and objective_wants_root(self.cfg.objective) \
+                and access_achieved(_allv) and not root_achieved(_allv):
+            # a foothold was gained but the objective asked for root — report the
+            # partial result honestly instead of calling the run complete
+            self.stopped_reason = ("foothold gained — root NOT achieved "
+                                   "(no privilege escalation)")
             self.audit.record("objective_verdict", achieved=False,
                               objective=self.cfg.objective,
                               reason=self.stopped_reason)

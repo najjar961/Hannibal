@@ -403,6 +403,49 @@ class TestRealBoxHardening(unittest.TestCase):
         self.assertIsNone(wa.redirect_host("http://10.0.0.5", to_ip))
         self.assertIsNone(wa.redirect_host("http://10.0.0.5", none))
 
+    def test_vhost_recovered_from_recon(self):
+        from hannibal import webauth as wa
+        findings = [Finding("web", "10.0.0.5",
+                            "Did not follow redirect to http://dc-2/",
+                            {"title": "Did not follow redirect to http://dc-2/"},
+                            parent_target="10.0.0.5")]
+        self.assertEqual(wa.vhost_from_findings(findings, "10.0.0.5"), "dc-2")
+        # no redirect note -> nothing
+        plain = [Finding("web", "10.0.0.5", "HTTP 200 — Home", {"title": "Home"},
+                         parent_target="10.0.0.5")]
+        self.assertIsNone(wa.vhost_from_findings(plain, "10.0.0.5"))
+
+    def test_crawl_follows_vhost_absolute_links(self):
+        from hannibal import webauth as wa
+        # WordPress emits absolute links to its vhost name; the crawler must
+        # follow them (rewritten to the in-scope IP) to reach the page holding
+        # the second password word
+        pages = {
+            "http://10.0.0.5": wa.Page(True,
+                '<a href="http://dc-2/?p=7">post</a> lorem adipiscing'),
+            "http://10.0.0.5/?p=7": wa.Page(True, "parturient montes nascetur"),
+        }
+        def get(u):
+            return pages.get(u.rstrip("/") if u != "http://10.0.0.5" else u,
+                             wa.Page(False, ""))
+        words = [w.lower() for w in wa.site_wordlist(
+            "http://10.0.0.5", get, internal_hosts=("10.0.0.5", "dc-2"))]
+        self.assertIn("adipiscing", words)
+        self.assertIn("parturient", words)   # only reachable via the vhost link
+
+    def test_rest_api_wordlist(self):
+        from hannibal import webauth as wa
+        import json as _j
+        posts = _j.dumps([{"title": {"rendered": "Flag"},
+                           "content": {"rendered": "<p>parturient montes</p>"},
+                           "excerpt": {"rendered": ""}, "slug": "flag"}])
+        def get(u):
+            if "/wp-json/wp/v2/posts" in u:
+                return wa.Page(True, posts)
+            return wa.Page(True, "[]")
+        words = [w.lower() for w in wa.rest_wordlist("http://10.0.0.5", get)]
+        self.assertIn("parturient", words)   # reached via REST, not HTML crawl
+
     def test_nonstandard_ssh_port_is_a_candidate(self):
         from hannibal import ssh_foothold as sf
         findings = [

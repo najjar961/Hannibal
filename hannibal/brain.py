@@ -363,6 +363,33 @@ def access_achieved(findings: List[Finding]) -> bool:
     return any(f.kind in _ACCESS_KINDS for f in findings)
 
 
+# An objective can ask specifically for ROOT / privilege escalation, not merely
+# any foothold. "compromise the host and escalate to root" is met by a tom
+# foothold only if that foothold is carried through to root — so a user shell
+# with no escalation must NOT read as "objective complete".
+_ROOT_INTENT = re.compile(
+    r"\b(root|priv\w*|escalat\w*|administrat\w*|superuser|uid\s*0|"
+    r"domain\s+admin)\b", re.I)
+
+
+def objective_wants_root(objective: str) -> bool:
+    """True if the objective asks for root / privilege escalation specifically,
+    beyond gaining an initial foothold."""
+    return bool(_ROOT_INTENT.search(objective or ""))
+
+
+def root_achieved(findings: List[Finding]) -> bool:
+    """True only when a finding proves root / full administrative access — an
+    access finding for the root user or a critical-severity access result — not
+    a mere user foothold or a recovered credential."""
+    for f in findings:
+        d = f.data or {}
+        if f.kind == "access" and (d.get("user") == "root"
+                                   or d.get("severity") == "critical"):
+            return True
+    return False
+
+
 def _phase_satisfied(goal: str, specs: List[CommandSpec]) -> bool:
     """Do these commands actually advance the phase the objective names?
 
@@ -384,7 +411,10 @@ def _phase_satisfied(goal: str, specs: List[CommandSpec]) -> bool:
     if "discovery" in g or "sweep" in g:
         return "-sn" in joined
     if "port" in g:
-        return "-p-" in joined or "--top-ports" in joined
+        # only a FULL scan (-p-) satisfies port discovery: a --top-ports scan
+        # misses services on non-standard high ports (e.g. SSH on 7744). If the
+        # model only did top-ports, the coverage guard forces the full scan.
+        return "-p-" in joined
     return bool(specs)
 
 
