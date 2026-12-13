@@ -30,44 +30,56 @@ def vulnscan_done(host):
     return Finding("note", f"{host}:vs", "attack phase ran",
                    {"phase": "vulnscan"}, parent_target=host)
 
+def portscan(host):  # evidence that a full -p- scan ran for this host
+    return Finding("note", f"portscan:{host}", "full TCP port scan completed",
+                   {"phase": "portscan", "status": "done", "full": True},
+                   parent_target=host)
+
 
 class TestCoverageGuard(unittest.TestCase):
-    def test_port_only_host_is_not_done(self):
-        # THE BUG: host known only via a port scan (no 'host' finding, no -sV).
-        # Must still demand service/version enumeration.
+    def test_partial_portscan_still_demands_full_scan(self):
+        # THE BUG (DC-2 run12): a top-ports scan found 80/22 but no full -p- ran,
+        # so SSH on a high port (7744) would be missed. Port findings alone must
+        # NOT satisfy discovery — a full scan is still required.
         g = coverage_next([port(H, 80, "http"), port(H, 22, "ssh")])
-        self.assertIsNotNone(g, "port-only host wrongly treated as complete")
-        self.assertIn("service", g.goal.lower())
+        self.assertIsNotNone(g, "partial port scan wrongly treated as complete")
+        self.assertIn("port", g.goal.lower())
 
     def test_services_without_versions_force_enum(self):
-        # names but no versions -> not service-enumerated
-        g = coverage_next([port(H, 80, "http")])
+        # names but no versions -> not service-enumerated (full scan already ran)
+        g = coverage_next([portscan(H), port(H, 80, "http")])
         self.assertIn("service", g.goal.lower())
 
     def test_versioned_then_web_fingerprint_required(self):
-        g = coverage_next([service(H, 80, "http", "Apache 2.4")])
+        g = coverage_next([portscan(H), service(H, 80, "http", "Apache 2.4")])
         self.assertIsNotNone(g)
         self.assertIn("web", g.goal.lower())
 
     def test_web_on_nonstandard_port_still_detected(self):
         # web only on 8080 — the old 80/443-only check missed this
-        g = coverage_next([service(H, 8080, "http-proxy", "Jetty 9.4")])
+        g = coverage_next([portscan(H), service(H, 8080, "http-proxy", "Jetty 9.4")])
         self.assertIsNotNone(g)
         self.assertIn("web", g.goal.lower())
 
     def test_web_fingerprinted_then_vuln_scan_required(self):
-        g = coverage_next([service(H, 80, "http", "Apache 2.4"), web(H)])
+        g = coverage_next([portscan(H), service(H, 80, "http", "Apache 2.4"), web(H)])
         self.assertIsNotNone(g)
         self.assertIn("vuln", g.goal.lower())
 
     def test_full_depth_is_done(self):
-        g = coverage_next([service(H, 80, "http", "Apache 2.4"), web(H),
-                           vulnscan_done(H)])
+        g = coverage_next([portscan(H), service(H, 80, "http", "Apache 2.4"),
+                           web(H), vulnscan_done(H)])
         self.assertIsNone(g, "fully-enumerated host should be complete")
 
-    def test_non_web_host_done_after_versions(self):
-        # a host with only ssh needs no web/vuln phase
-        g = coverage_next([service(H, 22, "ssh", "OpenSSH 8.2")])
+    def test_non_web_host_done_after_full_scan_and_versions(self):
+        # a host with only ssh needs no web/vuln phase — once a full scan ran
+        g = coverage_next([portscan(H), service(H, 22, "ssh", "OpenSSH 8.2")])
+        self.assertIsNone(g)
+
+    def test_full_scan_with_no_open_ports_is_done(self):
+        # a full scan ran and found nothing open -> nothing left to enumerate
+        host = Finding("host", H, "up", {})
+        g = coverage_next([host, portscan(H)])
         self.assertIsNone(g)
 
 
@@ -94,8 +106,9 @@ class TestEnforceCoverage(unittest.TestCase):
     """The depth floor holds every round, even when the model skips a phase
     without declaring done."""
     def _service_state(self):
-        # versioned web service present, but no 'web' finding yet -> web is the gap
-        return [service(H, 80, "http", "Apache 2.4")]
+        # full scan ran + versioned web service present, but no 'web' finding
+        # yet -> web is the gap
+        return [portscan(H), service(H, 80, "http", "Apache 2.4")]
 
     def test_skip_web_jump_to_vuln_is_corrected(self):
         from hannibal.brain import enforce_coverage
@@ -128,7 +141,8 @@ class TestEnforceCoverage(unittest.TestCase):
     def test_no_gap_leaves_plan_alone(self):
         from hannibal.brain import enforce_coverage
         from hannibal.types import Plan, GeneralObjective
-        done_state = [service(H, 80, "http", "Apache 2.4"), web(H), vulnscan_done(H)]
+        done_state = [portscan(H), service(H, 80, "http", "Apache 2.4"), web(H),
+                      vulnscan_done(H)]
         mp = Plan(False, "x", [GeneralObjective("something else", "")])
         plan, forced = enforce_coverage(mp, done_state)
         self.assertIsNone(forced)

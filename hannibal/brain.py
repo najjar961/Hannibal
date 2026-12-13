@@ -77,11 +77,28 @@ def _primary_host(findings: List[Finding], scope: List[str]) -> str:
     return scope[0] if scope else "target"
 
 
+def _full_portscan_done(findings: List[Finding], host: str) -> bool:
+    """True once a FULL TCP port scan (nmap -p-) has completed for `host`.
+
+    A top-ports or default scan produces 'port'/'service' findings but leaves
+    services on high / non-standard ports undiscovered (DC-2 runs SSH on 7744).
+    So port findings alone must NOT satisfy port discovery — otherwise the whole
+    foothold phase is silently skipped whenever the model skips -p-."""
+    return any(f.kind == "note" and (f.data or {}).get("phase") == "portscan"
+               and _host_of(f, host) for f in findings)
+
+
 def _host_next(findings: List[Finding], host: str):
     """The next recon step a single host still needs, or None if it's done."""
+    # 0. a COMPLETE port map comes first. A model that only runs a top-ports
+    #    scan finds 80 but misses SSH on a high port, which skips the foothold
+    #    phase entirely — require explicit evidence of a full -p- scan.
+    if not _full_portscan_done(findings, host):
+        return GeneralObjective(f"full port scan on {host}",
+                                "scan all 65535 TCP ports, not just the common ones")
     has_ports = _has_for(findings, "port", host) or _has_for(findings, "service", host)
     if not has_ports:
-        return GeneralObjective(f"port scan on {host}", "find the open ports")
+        return None    # a full scan ran and the host exposes no TCP ports
     ports = _open_ports_for(findings, host)
     if ports and not _has_for(findings, "service", host):
         return GeneralObjective(f"service and version enumeration on {host}",
@@ -388,6 +405,18 @@ def root_achieved(findings: List[Finding]) -> bool:
                                    or d.get("severity") == "critical"):
             return True
     return False
+
+
+# a real session on the target (a shell/foothold), as opposed to credentials we
+# recovered but have not yet turned into access. Recovered creds mean the run
+# COULD get in, not that it did — so they must not read as "foothold gained".
+_FOOTHOLD_KINDS = {"access", "foothold", "shell", "session"}
+
+
+def foothold_achieved(findings: List[Finding]) -> bool:
+    """True if the run established an actual session/foothold on the target, not
+    merely recovered credentials."""
+    return any(f.kind in _FOOTHOLD_KINDS for f in findings)
 
 
 def _phase_satisfied(goal: str, specs: List[CommandSpec]) -> bool:

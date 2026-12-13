@@ -212,6 +212,18 @@ class Orchestrator:
             output = self.auth.scrub(output)     # secrets never reach the store
         self.store.finish_task(task.id, "done", output)
 
+        # mark a FULL TCP port scan so the coverage floor knows port discovery
+        # is genuinely complete. A top-ports scan finds 80 but misses SSH on a
+        # high port (DC-2 -> 7744); without this signal the floor would accept a
+        # partial scan and skip the whole foothold phase.
+        if spec.binary == "nmap" and "-p-" in spec.as_cmdline():
+            _ph = spec.targets[0] if spec.targets else ""
+            self.store.add_finding(Finding(
+                "note", f"portscan:{_ph}",
+                f"full TCP port scan completed on {_ph}",
+                {"phase": "portscan", "status": "done", "full": True},
+                parent_target=_ph))
+
         # 6. parse -> findings (+ injection scan on untrusted output)
         findings, sr = parse(spec, output, task.id)
         if profile is not None:
@@ -688,33 +700,57 @@ class Orchestrator:
                 self._log(f"  {w.severity.upper():8} {w.host}:{w.port} {w.title}{ref}")
             self.audit.record("weakness_scan", leads=len(self.weaknesses), counts=wc)
 
-        # honest completion verdict: a 'done' from the recon floor means recon
-        # finished, NOT that an access/root objective was met. If the objective
-        # asked for more than reconnaissance and no foothold was gained, say so
-        # instead of reporting "objective complete". When an exploitation
-        # capability lands and produces an access finding, this flips to a real
-        # success automatically (see brain.access_achieved).
+        # honest completion verdict, judged on what was ACHIEVED rather than why
+        # the planning loop ended. The SSH foothold / privesc phase runs after
+        # that loop, so a root reached there lands AFTER stopped_reason was set
+        # (to "objective complete" or "converged — inconclusive"): report the
+        # real outcome in both directions —
+        #   * reached the goal  -> say so, even if the loop had 'converged';
+        #   * fell short of it   -> don't let a recon 'done' read as success.
         from .brain import (objective_wants_access, access_achieved,
-                             objective_wants_root, root_achieved)
+                             objective_wants_root, root_achieved,
+                             foothold_achieved)
         _allv = self.store.all_findings()
+        _wants_access = objective_wants_access(self.cfg.objective)
+        _wants_root = objective_wants_root(self.cfg.objective)
+        _got_access = access_achieved(_allv)      # a session OR recovered creds
+        _got_foothold = foothold_achieved(_allv)  # an actual session only
+        _got_root = root_achieved(_allv)
         _completeish = self.stopped_reason in (
             "objective complete", "converged — remaining phases inconclusive")
-        if _completeish and objective_wants_access(self.cfg.objective) \
-                and not access_achieved(_allv):
-            leads = len(self.weaknesses)
-            tail = (f"; {leads} lead(s) flagged for manual exploitation"
-                    if leads else "")
-            self.stopped_reason = ("reconnaissance complete — access objective "
-                                   f"NOT achieved (no foothold gained){tail}")
+        if _wants_root and _got_root:
+            # root reached — the objective is met regardless of how the loop ended
+            self.stopped_reason = "objective complete — root achieved"
+            self.audit.record("objective_verdict", achieved=True,
+                              objective=self.cfg.objective,
+                              reason=self.stopped_reason)
+        elif _wants_access and _got_foothold and not _wants_root:
+            # an access objective (not asking for root) and a session landed
+            self.stopped_reason = "objective complete — access gained"
+            self.audit.record("objective_verdict", achieved=True,
+                              objective=self.cfg.objective,
+                              reason=self.stopped_reason)
+        elif _completeish and _wants_root and _got_foothold and not _got_root:
+            # a real session was established but the objective asked for root —
+            # report the partial result honestly instead of calling it complete
+            self.stopped_reason = ("foothold gained — root NOT achieved "
+                                   "(no privilege escalation)")
             self.audit.record("objective_verdict", achieved=False,
                               objective=self.cfg.objective,
                               reason=self.stopped_reason)
-        elif _completeish and objective_wants_root(self.cfg.objective) \
-                and access_achieved(_allv) and not root_achieved(_allv):
-            # a foothold was gained but the objective asked for root — report the
-            # partial result honestly instead of calling the run complete
-            self.stopped_reason = ("foothold gained — root NOT achieved "
-                                   "(no privilege escalation)")
+        elif _completeish and _wants_access and not _got_foothold:
+            # no session established. Distinguish "recovered creds but never got
+            # in" from "recon only" — the first is a real lead, not a foothold.
+            leads = len(self.weaknesses)
+            tail = (f"; {leads} lead(s) flagged for manual exploitation"
+                    if leads else "")
+            if _got_access:                       # credentials but no session
+                self.stopped_reason = ("credentials recovered — no session "
+                                       f"established; access NOT achieved{tail}")
+            else:
+                self.stopped_reason = ("reconnaissance complete — access "
+                                       "objective NOT achieved (no foothold "
+                                       f"gained){tail}")
             self.audit.record("objective_verdict", achieved=False,
                               objective=self.cfg.objective,
                               reason=self.stopped_reason)

@@ -152,6 +152,9 @@ class TestCoverageGuard(unittest.TestCase):
     def test_ports_without_services_need_enum(self):
         from hannibal.brain import coverage_next
         findings = [Finding("host", "10.0.0.1", "up", {}),
+                    Finding("note", "portscan:10.0.0.1", "full scan",
+                            {"phase": "portscan", "status": "done"},
+                            parent_target="10.0.0.1"),
                     Finding("port", "10.0.0.1:80", "open", {"port": 80})]
         gap = coverage_next(findings)
         self.assertIsNotNone(gap)
@@ -160,6 +163,9 @@ class TestCoverageGuard(unittest.TestCase):
     def test_full_coverage_returns_none(self):
         from hannibal.brain import coverage_next
         findings = [Finding("host", "10.0.0.1", "up", {}),
+                    Finding("note", "portscan:10.0.0.1", "full scan",
+                            {"phase": "portscan", "status": "done"},
+                            parent_target="10.0.0.1"),
                     Finding("service", "10.0.0.1:22", "ssh", {"port": 22, "version": "x"}),
                     Finding("web", "10.0.0.1", "http", {}),
                     Finding("note", "vulnscan:10.0.0.1", "done",
@@ -171,6 +177,9 @@ class TestCoverageGuard(unittest.TestCase):
     def test_mapped_web_without_attack_phase_is_not_covered(self):
         from hannibal.brain import coverage_next
         findings = [Finding("host", "10.0.0.1", "up", {}),
+                    Finding("note", "portscan:10.0.0.1", "full scan",
+                            {"phase": "portscan", "status": "done"},
+                            parent_target="10.0.0.1"),
                     Finding("service", "10.0.0.1:80", "http", {"port": 80, "version": "x"}),
                     Finding("web", "10.0.0.1", "http", {}, parent_target="10.0.0.1")]
         gap = coverage_next(findings)
@@ -181,6 +190,9 @@ class TestCoverageGuard(unittest.TestCase):
         # a held (unapproved) attack must not be re-queued every round
         from hannibal.brain import coverage_next
         findings = [Finding("host", "10.0.0.1", "up", {}),
+                    Finding("note", "portscan:10.0.0.1", "full scan",
+                            {"phase": "portscan", "status": "done"},
+                            parent_target="10.0.0.1"),
                     Finding("service", "10.0.0.1:80", "http", {"port": 80, "version": "x"}),
                     Finding("web", "10.0.0.1", "http", {}, parent_target="10.0.0.1"),
                     Finding("note", "held:10.0.0.1:nuclei", "held",
