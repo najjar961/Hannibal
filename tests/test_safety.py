@@ -362,6 +362,60 @@ class TestSshFoothold(unittest.TestCase):
         self.assertEqual(roots[0].data["via_user"], "jerry")   # hopped to jerry
         self.assertEqual(roots[0].data["login_user"], "tom")   # logged in as tom
 
+    def test_exploit_path_is_box_agnostic(self):
+        """Anti-hardwiring guard: the execute-path exploitation logic must root a
+        box that is NOT in the sim lab, from dynamic inputs alone — different
+        user, port and privesc vector than DC-2. If this ever fails, something
+        box-specific (a hardcoded user/cred/port/vector) has crept in.
+        """
+        from hannibal import ssh_foothold as sf
+        from hannibal.lab import resolve_box
+
+        HOST, PORT = "10.99.99.99", 2222        # deliberately outside the lab
+        self.assertIsNone(resolve_box([HOST]),
+                          "test box must not exist in the sim LAB")
+
+        class _ArbitraryBoxShell:
+            # alice (restricted, escaped by the connector) -> su bob -> bob has
+            # NOPASSWD sudo LESS -> root. None of these match the DC-2 fixture.
+            def __init__(self, user):
+                self.user = user
+                self.restricted = True
+                self.escaped = True
+            def run(self, cmd):
+                c = cmd.strip()
+                if c == "id":
+                    uid = 2001 if self.user == "alice" else 2002
+                    return f"uid={uid}({self.user}) gid={uid}({self.user})"
+                if "sudo -n -l" in c:
+                    return ("(root) NOPASSWD: /usr/bin/less" if self.user == "bob"
+                            else f"Sorry, user {self.user} may not run sudo.")
+                if c.startswith("sudo -n id"):
+                    return "a password is required"
+                return ""
+            def run_pager(self, launch, escape):
+                if self.user == "bob" and "less" in launch:
+                    return "uid=0(root) gid=0(root) groups=0(root)"
+                return "not allowed"
+            def su(self, user, password):
+                if user == "bob" and password == "s3cr3t-hop":
+                    self.user = "bob"
+                    return True
+                return False
+            def close(self):
+                pass
+
+        creds = [("alice", "hunter2"), ("bob", "s3cr3t-hop")]
+        # bob has no direct SSH — the only path is alice -> su bob, like a real box
+        connect = lambda h, p, u, pw: _ArbitraryBoxShell(u) if u == "alice" else None
+        acc = sf.exploit_host(HOST, PORT, creds, connect)
+
+        roots = [f for f in acc if f.data.get("user") == "root"]
+        self.assertTrue(roots, "arbitrary box not rooted — logic may be box-specific")
+        self.assertIn("less", roots[0].data["vector"].lower())  # not git
+        self.assertEqual(roots[0].data["via_user"], "bob")      # hopped, dynamically
+        self.assertEqual(roots[0].data["login_user"], "alice")
+
     def _run(self, objective, scope, **kw):
         from hannibal.config import RunConfig
         from hannibal.orchestrator import Orchestrator
