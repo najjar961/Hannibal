@@ -75,6 +75,7 @@ def cmd_run(a: argparse.Namespace) -> int:
         sandbox_image=a.sandbox_image,
         notify=a.notify, notify_min=a.notify_min,
         auth_file=a.auth or "",
+        proxy=a.proxy or a.proxy_intercept, proxy_intercept=a.proxy_intercept,
     )
     if not cfg.scope:
         print("error: --scope is required (the authorized targets)", file=sys.stderr)
@@ -195,6 +196,7 @@ def cmd_watch(a: argparse.Namespace) -> int:
         sandbox_image=a.sandbox_image,
         notify=a.notify, notify_min=a.notify_min,
         auth_file=a.auth or "",
+        proxy=a.proxy or a.proxy_intercept, proxy_intercept=a.proxy_intercept,
     )
     if not cfg.scope:
         print("error: --scope is required (the authorized targets)", file=sys.stderr)
@@ -566,6 +568,16 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--semantic", action="store_true",
                    help="enable the model-based second-stage injection judge "
                         "(needs a real --backend; catches paraphrase/multilingual)")
+    r.add_argument("--proxy", action="store_true",
+                   help="route HTTP tools through an in-process scope proxy so "
+                        "runtime egress (redirects, resolved hosts) is enforced "
+                        "on the wire too; records bodies for validation "
+                        "(effective with --execute)")
+    r.add_argument("--proxy-intercept", action="store_true",
+                   help="also MITM HTTPS (mint a leaf cert per host) so HTTPS "
+                        "bodies are captured for validation; implies --proxy and "
+                        "needs the 'cryptography' package (falls back to "
+                        "tunnelling without it)")
     r.add_argument("--max-auto-tier", type=int, default=1, choices=[1, 2],
                    help="highest risk tier that runs without a human: "
                         "1 = recon only (default), 2 = attack wraiths too "
@@ -651,6 +663,12 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("--workers", type=int, default=4)
     w.add_argument("--execute", action="store_true",
                    help="actually run the tools (default: deterministic dry-run)")
+    w.add_argument("--proxy", action="store_true",
+                   help="route HTTP tools through an in-process scope proxy "
+                        "(runtime egress backstop; effective with --execute)")
+    w.add_argument("--proxy-intercept", action="store_true",
+                   help="also MITM HTTPS so HTTPS bodies are captured; implies "
+                        "--proxy, needs 'cryptography'")
     w.add_argument("--max-auto-tier", type=int, default=1, choices=[1, 2],
                    help="1 = recon only (default), 2 = attack wraiths too "
                         "(only for your own isolated lab)")

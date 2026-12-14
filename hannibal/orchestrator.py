@@ -31,6 +31,8 @@ from .validator import validate_findings, validation_counts
 from .analysis import analyze, summarize
 from .llm import LLMClient
 from .semantic import LLMJudge
+from .injection import scan
+from .proxy import ScopeProxy
 from . import commands as cmd
 from .parse import parse
 
@@ -83,6 +85,7 @@ class Orchestrator:
         self.notifier = _notifier_from_config(cfg)
         self._print_lock = threading.Lock()
         self.stopped_reason = ""
+        self.proxy = None                 # runtime scope proxy (execute+proxy only)
         self.validated_counts = (0, 0)    # (confirmed, total) vuln findings
         self.weaknesses: list = []        # known-weakness leads (advisory)
         self._phase_attempts: dict = {}   # objective goal -> times issued
@@ -205,9 +208,11 @@ class Orchestrator:
         self.audit.record("command_exec", task=task.id, cmd=spec.as_cmdline(),
                           mode="execute" if self.cfg.execute else "dry-run",
                           **({"auth": profile.name} if profile else {}))
+        proxy_addr = self.proxy.address if self.proxy is not None else None
         output = cmd.run(spec, self.cfg.execute, self.cfg.command_timeout,
                          sandbox=self.sandbox, auth_profile=profile,
-                         avoid=self.auth.avoid_regex(profile) if profile else "")
+                         avoid=self.auth.avoid_regex(profile) if profile else "",
+                         proxy_addr=proxy_addr)
         if self.auth is not None:
             output = self.auth.scrub(output)     # secrets never reach the store
         self.store.finish_task(task.id, "done", output)
@@ -402,6 +407,36 @@ class Orchestrator:
                                        if self.sandbox else None))
             self._log(f"\n⚔  HANNIBAL — {cfg.summary()}\n" + "─" * 60)
         self._auth_preflight()
+
+        # runtime egress backstop: route HTTP tools through a scope proxy so the
+        # destinations they actually reach (after redirects / DNS) are enforced
+        # on the wire, below the static guard. Only meaningful with real traffic.
+        if cfg.proxy and cfg.execute:
+            ca = None
+            if cfg.proxy_intercept:
+                from .tls_intercept import make_ca
+                ca = make_ca(cfg.workdir)
+                if ca is None:
+                    self.audit.record("proxy_intercept_unavailable")
+                    self._log("  ⚠ --proxy-intercept needs the 'cryptography' "
+                              "package; falling back to tunnelling (HTTPS bodies "
+                              "not captured). pip install cryptography")
+            self.proxy = ScopeProxy(
+                self.scope.why_out_of_scope,
+                scan=lambda body: scan(body).suspicious,
+                on_block=lambda host, reason, kind: self.audit.record(
+                    "proxy_blocked", host=host, reason=reason, kind=kind,
+                    control="proxy"),
+                ca=ca,
+            ).start()
+            self.audit.record("proxy_start", address=self.proxy.address,
+                              intercept=bool(ca))
+            mode = "TLS-intercepting" if ca else "tunnelling"
+            self._log(f"  ⛨ scope proxy on {self.proxy.address} — "
+                      f"runtime egress backstop active ({mode})")
+            if ca is not None and ca.ca_cert_path:
+                self._log(f"     CA → {ca.ca_cert_path}  (PD scanners skip TLS "
+                          f"verify; trust this for verifying clients)")
 
         while True:
             stop = self.budget.check()
@@ -674,6 +709,14 @@ class Orchestrator:
         all_f = self.store.all_findings()
         vulns = [f for f in all_f if f.kind == "vuln"]
         if vulns:
+            # if the scope proxy captured the real response bodies, corroborate
+            # each detection against what the tool actually received, not just
+            # the scanner's extracted snippet. Attacker-controlled, so a body
+            # that trips the injection scan marks the finding suspicious — which
+            # the validator then refuses to auto-confirm.
+            if self.proxy is not None:
+                from .validator import enrich_evidence
+                enrich_evidence(vulns, self.proxy.transcript)
             for f in validate_findings(vulns):
                 self.store.add_finding(f)
                 self.audit.record("validation", target=f.target,
@@ -796,4 +839,15 @@ class Orchestrator:
                 self.validated_counts, held, len(self.weaknesses),
                 _autonomy.format_line(self.autonomy) if self.autonomy else "",
                 f"report: hannibal report {self.cfg.workdir} --html")
+
+        # tear down the runtime proxy and record what it saw
+        if self.proxy is not None:
+            stats = self.proxy.stats()
+            self.audit.record("proxy_summary", **stats)
+            if stats["blocked"]:
+                self._log(f"⛨ scope proxy blocked {stats['blocked']} out-of-scope "
+                          f"request(s) on the wire (see audit: proxy_blocked)")
+            self.proxy.stop()
+            self.proxy = None
+
         self.store.close()
