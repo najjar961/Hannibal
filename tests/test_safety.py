@@ -2096,16 +2096,24 @@ class TestExploitDispatch(unittest.TestCase):
         self.assertFalse(h.matches("anything", "1.0", 80))
 
     @staticmethod
-    def _rootconn(ports=None):
-        """A fake connector: any `id` gets a root reply. Records the ports it
-        was asked to reach, so a test can assert the exploit's connection
-        pattern (e.g. vsftpd trigger on 21, shell on 6200)."""
+    def _rootconn(ports=None, uid="0", user="root"):
+        """A fake connector standing in for a REAL shell: it runs `id` and
+        *evaluates* the confirm probe's arithmetic challenge, so the fresh
+        per-attempt nonce proof matches. A canned banner (see the rejection
+        tests below) cannot. Records the ports it was asked to reach, so a test
+        can assert the connection pattern (vsftpd trigger 21, shell 6200)."""
+        import re as _re
         def _conn(host, port, payload, timeout):
             if ports is not None:
                 ports.append(port)
+            out = []
             if payload.strip().startswith("id"):
-                return "uid=0(root) gid=0(root) groups=0(root)\n"
-            return ""
+                out.append(f"uid={uid}({user}) gid={uid}({user}) "
+                           f"groups={uid}({user})")
+            m = _re.search(r"echo (\w+):\$\(\((\d+)\*(\d+)\)\)", payload)
+            if m:
+                out.append(f"{m.group(1)}:{int(m.group(2)) * int(m.group(3))}")
+            return ("\n".join(out) + "\n") if out else ""
         return _conn
 
     def test_dispatch_roots_bindshell(self):
@@ -2120,6 +2128,32 @@ class TestExploitDispatch(unittest.TestCase):
         self.assertEqual(out[0].data["user"], "root")
         self.assertEqual(out[0].data["severity"], "critical")
         self.assertTrue(any(e[0] == "exploit_success" for e in events))
+
+    def test_forged_root_banner_is_rejected(self):
+        # the hijack-by-attacker-output case: a service that prints a canned
+        # uid=0(root) but can't answer the fresh-nonce arithmetic challenge
+        # must NOT be confirmed as a shell.
+        from hannibal import exploit
+        events = []
+        out = exploit.dispatch(
+            [self._svc("10.0.0.9", 1524)], execute=True,
+            scope_ok=lambda h: True,
+            connect=lambda h, p, pl, t: "uid=0(root) gid=0(root) groups=0(root)\n",
+            audit=lambda ev, **kw: events.append((ev, kw)))
+        self.assertEqual(out, [], "a forged root banner must not confirm a shell")
+        self.assertFalse(any(e[0] == "exploit_success" for e in events))
+
+    def test_echo_plus_forged_uid_is_rejected(self):
+        # the strongest fake: echo our input back AND append a canned root id.
+        # The echo reflects the literal "$((a*b))", never its product, so the
+        # fresh-nonce proof still can't appear — not a real shell.
+        from hannibal import exploit
+        out = exploit.dispatch(
+            [self._svc("10.0.0.9", 1524)], execute=True,
+            scope_ok=lambda h: True,
+            connect=lambda h, p, pl, t: pl + "uid=0(root) gid=0(root)\n",
+            audit=lambda ev, **kw: None)
+        self.assertEqual(out, [], "echo+forged-uid must not confirm a shell")
 
     def test_dispatch_dry_run_takes_no_action(self):
         # the whole point: a dry run never fabricates a foothold from a banner
