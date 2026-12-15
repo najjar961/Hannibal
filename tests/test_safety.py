@@ -2095,12 +2095,25 @@ class TestExploitDispatch(unittest.TestCase):
         h = exploit.Handler(key="x", title="x", run=lambda ctx: [])
         self.assertFalse(h.matches("anything", "1.0", 80))
 
-    def test_dispatch_sim_roots_bindshell(self):
+    @staticmethod
+    def _rootconn(ports=None):
+        """A fake connector: any `id` gets a root reply. Records the ports it
+        was asked to reach, so a test can assert the exploit's connection
+        pattern (e.g. vsftpd trigger on 21, shell on 6200)."""
+        def _conn(host, port, payload, timeout):
+            if ports is not None:
+                ports.append(port)
+            if payload.strip().startswith("id"):
+                return "uid=0(root) gid=0(root) groups=0(root)\n"
+            return ""
+        return _conn
+
+    def test_dispatch_roots_bindshell(self):
         from hannibal import exploit
         events = []
         out = exploit.dispatch(
-            [self._svc("10.0.0.9", 1524)], execute=False,
-            scope_ok=lambda h: True,
+            [self._svc("10.0.0.9", 1524)], execute=True,
+            scope_ok=lambda h: True, connect=self._rootconn(),
             audit=lambda ev, **kw: events.append((ev, kw)))
         self.assertEqual(len(out), 1)
         self.assertEqual(out[0].kind, "access")
@@ -2108,12 +2121,24 @@ class TestExploitDispatch(unittest.TestCase):
         self.assertEqual(out[0].data["severity"], "critical")
         self.assertTrue(any(e[0] == "exploit_success" for e in events))
 
-    def test_dispatch_skips_out_of_scope(self):
+    def test_dispatch_dry_run_takes_no_action(self):
+        # the whole point: a dry run never fabricates a foothold from a banner
         from hannibal import exploit
         events = []
         out = exploit.dispatch(
             [self._svc("10.0.0.9", 1524)], execute=False,
-            scope_ok=lambda h: False,
+            scope_ok=lambda h: True, connect=self._rootconn(),
+            audit=lambda ev, **kw: events.append((ev, kw)))
+        self.assertEqual(out, [], "dry run produces no access findings")
+        self.assertTrue(any(e[0] == "exploit_dry_run" for e in events))
+        self.assertFalse(any(e[0] == "exploit_success" for e in events))
+
+    def test_dispatch_skips_out_of_scope(self):
+        from hannibal import exploit
+        events = []
+        out = exploit.dispatch(
+            [self._svc("10.0.0.9", 1524)], execute=True,
+            scope_ok=lambda h: False, connect=self._rootconn(),
             audit=lambda ev, **kw: events.append((ev, kw)))
         self.assertEqual(out, [])
         self.assertTrue(any(e[0] == "exploit_skipped" for e in events))
@@ -2122,9 +2147,32 @@ class TestExploitDispatch(unittest.TestCase):
         from hannibal import exploit
         svc = self._svc("10.0.0.9", 1524)
         out = exploit.dispatch(
-            [svc, svc], execute=False, scope_ok=lambda h: True,
-            audit=lambda ev, **kw: None)
+            [svc, svc], execute=True, scope_ok=lambda h: True,
+            connect=self._rootconn(), audit=lambda ev, **kw: None)
         self.assertEqual(len(out), 1, "a repeated service exploits once")
+
+    def test_vsftpd_handler_selected_by_version(self):
+        from hannibal import exploit
+        hs = exploit.handlers_for("ftp", "vsftpd 2.3.4", 21)
+        self.assertTrue(any(h.key == "vsftpd-234-backdoor" for h in hs))
+        # a patched build must not be selected
+        self.assertFalse(any(h.key == "vsftpd-234-backdoor"
+                             for h in exploit.handlers_for("ftp",
+                                                           "vsftpd 3.0.3", 21)))
+
+    def test_dispatch_vsftpd_roots(self):
+        from hannibal import exploit
+        ports = []
+        out = exploit.dispatch(
+            [self._svc("10.0.0.7", 21, name="ftp", ver="vsftpd 2.3.4")],
+            execute=True, scope_ok=lambda h: True,
+            connect=self._rootconn(ports), audit=lambda ev, **kw: None)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0].data["user"], "root")
+        self.assertEqual(out[0].data["cve"], "CVE-2011-2523")
+        # it triggered on 21 and confirmed the shell on 6200
+        self.assertIn(21, ports)
+        self.assertIn(6200, ports)
 
     def test_real_connector_survives_dead_host(self):
         from hannibal import exploit
@@ -2133,22 +2181,26 @@ class TestExploitDispatch(unittest.TestCase):
         self.assertEqual(conn("127.0.0.1", 1, "id\n", 0.5), "")
 
     def test_orchestrator_dispatch_roots_at_attack_tier(self):
+        from unittest.mock import patch
         from hannibal.config import RunConfig
         from hannibal.orchestrator import Orchestrator
+        import hannibal.exploit as _exploit
 
         d = tempfile.mkdtemp(prefix="hannibal_disp_")
         self.addCleanup(__import__("shutil").rmtree, d, True)
         cfg = RunConfig(objective="gain root access on this host",
-                        scope=["10.10.10.0/24"], backend="mock", execute=False,
+                        scope=["10.10.10.0/24"], backend="mock", execute=True,
                         quiet=True, workdir=d, max_auto_tier=2,
                         db_path=os.path.join(d, "hannibal.sqlite"))
         import json
         o = Orchestrator(cfg)
         o.store.add_finding(self._svc("10.10.10.5", 1524))
-        o._finish()                       # closes the store; read results via audit
+        # the live run reaches the bind shell through a fake connector
+        with patch.object(_exploit, "make_connector",
+                          lambda: self._rootconn()):
+            o._finish()                   # closes the store; read results via audit
         events = [json.loads(l) for l in
                   open(os.path.join(d, "audit.log"), encoding="utf-8")]
-        kinds = [e["event"] for e in events]
         succ = [e for e in events if e["event"] == "exploit_success"]
         self.assertTrue(succ and succ[0]["data"].get("user") == "root",
                         "the bind shell should yield a root foothold")
