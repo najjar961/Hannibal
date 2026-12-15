@@ -37,6 +37,62 @@ from . import commands as cmd
 from .parse import parse
 
 
+def _runtime_failure(binary: str, output: str) -> Optional[str]:
+    """A tool that ran but failed at runtime, producing no usable output.
+
+    Distinct from an allowlist block (caught earlier) and from a clean empty
+    result (a scan that legitimately found nothing). Such a result must NOT be
+    marked ``done`` and credited to a phase, or the loop re-issues the command
+    and then reports a clean convergence it never earned. Returns a short
+    reason, or None if the run looks healthy.
+
+    Two layers:
+      * the sentinel strings ``commands.run`` emits for ANY tool when the child
+        process never produced usable output — a timeout, an exception, a tool
+        that isn't installed, a refused sandbox, or a non-zero exit with no
+        output. Missing a tool is the quiet one: without this, an uninstalled
+        httpx/whatweb returns "[skipped] …", counts as a success, and the phase
+        passes having scanned nothing.
+      * tool-specific signatures — nmap prints ``QUITTING!`` / ``exit="error"``
+        for a self-contradicting flag set (``-sn`` with ``-p-``/``-sV``) and,
+        with ``-oX``, always prints structure, so truly empty output means it
+        failed before producing any.
+    """
+    o = output or ""
+    s = o.lstrip()
+    if s.startswith("[timeout]"):
+        return "command timed out"
+    if s.startswith("[error]"):
+        return "command raised an error"
+    if s.startswith("[skipped]"):              # tool not installed on this host
+        return s[len("[skipped] "):].strip() or "tool not available"
+    if s.startswith("[sandbox-refused]"):
+        return "sandbox refused the command"
+    if s.startswith("[no output] exit="):
+        code = s[len("[no output] exit="):].split(None, 1)[0]
+        if code not in ("0", "0,"):            # exit 0 with no output can be legit
+            return f"command exited non-zero ({code}) with no output"
+    if binary == "nmap":
+        if "QUITTING!" in o:
+            return "nmap quit (contradictory or rejected flags)"
+        if 'exit="error"' in o:
+            return "nmap exited with an error"
+        if not o.strip():
+            return "nmap produced no output"
+    return None
+
+
+_MAX_CMD_RETRIES = 1  # timeout failures: retries before a command is given up
+
+
+def _is_transient(output: str) -> bool:
+    """True if a runtime failure might succeed on retry — a timeout (e.g. a slow
+    full ``-p-`` scan on a WAN/HTB host). Deterministic failures (contradictory
+    flags, a missing tool, a refused sandbox, nmap QUITTING) fail identically on
+    retry, so they are NOT transient and are banned on the first hit."""
+    return (output or "").lstrip().startswith("[timeout]")
+
+
 class Orchestrator:
     def __init__(self, cfg: RunConfig):
         self.cfg = cfg
@@ -95,6 +151,13 @@ class Orchestrator:
         self._resume_state: Optional[dict] = None   # set only by prepare_resume
         self._ckpt: Optional[dict] = None           # last checkpoint written
         self._requeued = 0
+        # loop-reliability tracking: a command that errors at runtime must not be
+        # credited to a phase, re-issued verbatim, or let a no-progress run pass
+        # as a clean convergence.
+        self._failed_cmdlines: set = set()   # cmdlines that errored this run
+        self._n_cmd_failed = 0               # commands that failed at runtime
+        self._n_cmd_ok = 0                   # commands that ran and produced output
+        self._transient_attempts: dict = {}  # cmdline -> timeout count (retryable)
 
     def _note_inconclusive(self, goal: str) -> None:
         """Record a visible note that a recon phase gave up, so the report is
@@ -166,6 +229,18 @@ class Orchestrator:
             self._log(f"  ⃠ [blocked] {spec.as_cmdline()} — {verr}")
             return
 
+        # 1b. don't spin on a known-bad command: one identical to a command that
+        # already errored at runtime this run would error again and produce
+        # nothing. Skip it so the loop can't stall re-issuing the same failure.
+        _line = spec.as_cmdline()
+        if _line in self._failed_cmdlines:
+            self.audit.record("command_skipped", task=task.id, cmd=_line,
+                              reason="identical command already failed this run")
+            self.store.finish_task(task.id, "skipped",
+                                   "identical command already failed this run")
+            self._log(f"  ↷ [skipped] {_line} — already failed this run")
+            return
+
         # 2. scope guard
         decision = self.scope.check(spec.targets, spec.args, binary=spec.binary)
         self.audit.record("scope_decision", task=task.id, cmd=spec.as_cmdline(),
@@ -209,12 +284,48 @@ class Orchestrator:
                           mode="execute" if self.cfg.execute else "dry-run",
                           **({"auth": profile.name} if profile else {}))
         proxy_addr = self.proxy.address if self.proxy is not None else None
-        output = cmd.run(spec, self.cfg.execute, self.cfg.command_timeout,
+        # a command that already timed out this run is retried with a longer
+        # budget — a slow full -p- scan is the usual culprit (first try = 1x).
+        _timeout = self.cfg.command_timeout * (self._transient_attempts.get(_line, 0) + 1)
+        output = cmd.run(spec, self.cfg.execute, _timeout,
                          sandbox=self.sandbox, auth_profile=profile,
                          avoid=self.auth.avoid_regex(profile) if profile else "",
                          proxy_addr=proxy_addr)
         if self.auth is not None:
             output = self.auth.scrub(output)     # secrets never reach the store
+
+        # a command that errored at runtime produced no usable output: record it,
+        # remember it so it isn't re-issued, and return WITHOUT marking it done,
+        # emitting the port-scan-complete note, or parsing findings. Otherwise a
+        # broken scan would both falsely satisfy the coverage floor and let the
+        # run report a convergence it never earned.
+        fail = _runtime_failure(spec.binary, output) if self.cfg.execute else None
+        if fail:
+            self._n_cmd_failed += 1
+            # Transient failures (a timeout) may succeed on retry — a slow full
+            # -p- scan is the classic case. Deterministic ones (bad flags, a
+            # missing tool, a refused sandbox, nmap QUITTING) fail identically
+            # every time. Permanently ban only the deterministic kind, and a
+            # transient one once it has used up its retries: banning a timeout on
+            # the first hit makes one slow scan fatal and fakes a "stalled" run.
+            transient = _is_transient(output)
+            if transient:
+                self._transient_attempts[_line] = \
+                    self._transient_attempts.get(_line, 0) + 1
+            max_retries = getattr(self.cfg, "max_cmd_retries", _MAX_CMD_RETRIES)
+            exhausted = transient and self._transient_attempts[_line] > max_retries
+            if not transient or exhausted:
+                self._failed_cmdlines.add(_line)
+            self.store.finish_task(task.id, "failed", output)
+            self.audit.record("command_failed", task=task.id, cmd=_line,
+                              reason=fail, transient=transient,
+                              will_retry=transient and not exhausted)
+            _tail = (" — will retry" if transient and not exhausted
+                     else " — retries exhausted" if transient else "")
+            self._log(f"  ✗ {spec.binary} {' '.join(spec.targets)} → FAILED "
+                      f"({fail}){_tail} — no findings")
+            return
+        self._n_cmd_ok += 1
         self.store.finish_task(task.id, "done", output)
 
         # mark a FULL TCP port scan so the coverage floor knows port discovery
@@ -761,7 +872,29 @@ class Orchestrator:
         _got_root = root_achieved(_allv)
         _completeish = self.stopped_reason in (
             "objective complete", "converged — remaining phases inconclusive")
-        if _wants_root and _got_root:
+        # did recon ever find a reachable service? An open port or an identified
+        # service is the minimum evidence that the target is up and not fully
+        # firewalled. Zero of them after scans that SUCCEEDED means nothing was
+        # reachable — a different outcome from "scanned, found services, but
+        # couldn't get in", and worth saying plainly.
+        _found_ports = any(f.kind in ("port", "service") for f in _allv)
+        # a run where every executed command failed at runtime and none succeeded
+        # learned nothing — it must NOT read as a clean convergence / negative
+        # result. Surfacing this is what lets an operator tell "the target has no
+        # exploitable path" apart from "the loop broke" (e.g. the tool kept
+        # erroring). This takes precedence: nothing was achieved to report.
+        _stalled = (self.cfg.execute and self._n_cmd_ok == 0
+                    and self._n_cmd_failed > 0
+                    and not _got_access and not _got_foothold and not _got_root)
+        if _stalled:
+            self.stopped_reason = (
+                f"stalled — {self._n_cmd_failed} command(s) failed at runtime and "
+                "none succeeded; results INCONCLUSIVE (not a clean negative — the "
+                "loop or the target needs checking)")
+            self.audit.record("objective_verdict", achieved=False, stalled=True,
+                              objective=self.cfg.objective,
+                              reason=self.stopped_reason)
+        elif _wants_root and _got_root:
             # root reached — the objective is met regardless of how the loop ended
             self.stopped_reason = "objective complete — root achieved"
             self.audit.record("objective_verdict", achieved=True,
@@ -780,6 +913,20 @@ class Orchestrator:
                                    "(no privilege escalation)")
             self.audit.record("objective_verdict", achieved=False,
                               objective=self.cfg.objective,
+                              reason=self.stopped_reason)
+        elif (self.cfg.execute and _completeish and self._n_cmd_ok > 0
+              and not _found_ports and not _got_access
+              and not _got_foothold and not _got_root):
+            # scans ran and SUCCEEDED, yet not one open port or service turned up.
+            # The target is down, unreachable, or fully filtered — report that
+            # plainly rather than as a finished assessment. This is a distinct
+            # negative from "found services but no way in": there was nothing to
+            # work with in the first place.
+            self.stopped_reason = ("no live host or open ports found — target "
+                                   "may be down, unreachable, or firewalled; "
+                                   "nothing was reachable to assess")
+            self.audit.record("objective_verdict", achieved=False,
+                              unreachable=True, objective=self.cfg.objective,
                               reason=self.stopped_reason)
         elif _completeish and _wants_access and not _got_foothold:
             # no session established. Distinguish "recovered creds but never got

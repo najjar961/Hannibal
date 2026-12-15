@@ -300,7 +300,15 @@ def rule_decompose(goal: str, findings: List[Finding],
     if "port" in g:
         return [CommandSpec("nmap", ["-p-", "--min-rate", "1000", "--open", host],
                             [host], f"full TCP port scan of {host}")]
-    # unknown goal -> safe no-op liveness check
+    # Unknown goal (e.g. a vague "enumerate the host X" the model emitted): don't
+    # dead-end on a bare -sn liveness check — that produces at most a host record
+    # and never ports/services, so a model stuck repeating a vague objective
+    # would stall the whole run. Advance to the next real recon step instead: if
+    # the host has not had a full port scan yet, run one; only once ports are
+    # mapped does a liveness check become the (harmless) fallback.
+    if not _full_portscan_done(findings, host):
+        return [CommandSpec("nmap", ["-p-", "--min-rate", "1000", "--open", host],
+                            [host], f"full TCP port scan of {host} (unknown goal)")]
     return [CommandSpec("nmap", ["-sn", host], [host], "fallback liveness check")]
 
 

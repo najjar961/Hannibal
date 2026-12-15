@@ -1918,3 +1918,231 @@ class TestRetester(unittest.TestCase):
         # simulate a full remediation: diff against an empty current -> all resolved
         allres = diff_findings(prev, [])
         self.assertTrue(allres and all(i.status == "resolved" for i in allres))
+
+
+class TestLoopReliability(unittest.TestCase):
+    """Regression guards for the silent-stall bug: a self-contradicting nmap
+    command (``-sn`` with ``-p-``/``-sV``) passed validation, errored at runtime,
+    produced nothing, and the loop re-issued it and then reported a clean
+    convergence it never earned. Diagnosed from a live Metasploitable2 run that
+    exited 'converged' with zero findings. Three independent fixes, each guarded
+    here."""
+
+    # --- Fix A: contradictory flags are rejected at validation -------------
+    def test_sn_with_port_flags_rejected(self):
+        for args in (["--open", "-Pn", "-T4", "-p-", "-sV", "-sn"],
+                     ["-sn", "-p-"],
+                     ["-sn", "-sV"],
+                     ["-sn", "-p", "80"],
+                     ["-sn", "--top-ports", "100"]):
+            spec = CommandSpec("nmap", args, ["10.10.10.5"], "x")
+            self.assertIsNotNone(validate(spec),
+                                 f"-sn + port flags must be rejected: {args}")
+
+    def test_legit_nmap_still_valid(self):
+        # a real full scan, a bare ping sweep, and -Pn (not -p) must all pass
+        for args in (["--open", "-Pn", "-T4", "-p-", "-sV"],
+                     ["-sn", "10.10.10.0/24"],
+                     ["-Pn", "-p-", "-sV"]):
+            spec = CommandSpec("nmap", args, ["10.10.10.5"], "x")
+            self.assertIsNone(validate(spec),
+                              f"legitimate nmap wrongly rejected: {args}")
+
+    # --- Fix A2: a vague/unknown goal still decomposes to a real scan ------
+    def test_unknown_goal_decomposes_to_full_scan(self):
+        from hannibal.brain import rule_decompose
+        # the exact phrasing the stalled run's model kept emitting
+        specs = rule_decompose("Enumerate the host 10.10.10.5", [], ["10.10.10.5"])
+        self.assertTrue(specs, "unknown goal produced no commands")
+        joined = " ".join(s.as_cmdline() for s in specs)
+        self.assertIn("-p-", joined,
+                      "unknown goal must escalate to a full port scan, not a "
+                      f"bare liveness check — got: {joined}")
+        self.assertNotIn("-sn", joined)
+
+    # --- Fix B: a runtime failure is detected (not marked 'done') ----------
+    def test_runtime_failure_detector(self):
+        from hannibal.orchestrator import _runtime_failure
+        quitting = ('<nmaprun><runstats><finished exit="error"/></runstats>'
+                    '</nmaprun>\nYou cannot use -F or -p ... QUITTING!')
+        self.assertIsNotNone(_runtime_failure("nmap", quitting))
+        self.assertIsNotNone(_runtime_failure("nmap", ""))            # empty = failed
+        self.assertIsNone(_runtime_failure("nmap",
+                          "Nmap scan report for 10.10.10.5\n80/tcp open http"))
+        # httpx/whatweb legitimately print nothing for a host with no web
+        self.assertIsNone(_runtime_failure("httpx", ""))
+
+    def test_generic_run_sentinels_detected(self):
+        # the sentinel strings commands.run() emits for ANY tool must all read
+        # as failures, so a timeout / missing tool / non-zero exit can't be
+        # miscounted as a successful, phase-satisfying command.
+        from hannibal.orchestrator import _runtime_failure
+        self.assertIsNotNone(_runtime_failure("nmap", "[timeout] after 60s"))
+        self.assertIsNotNone(_runtime_failure("nuclei", "[error] boom"))
+        self.assertIsNotNone(
+            _runtime_failure("httpx", "[skipped] httpx not installed on this host"))
+        self.assertIsNotNone(
+            _runtime_failure("katana", "[sandbox-refused] no runtime"))
+        self.assertIsNotNone(_runtime_failure("nmap", "[no output] exit=1"))
+        # a clean exit with no output is legitimate (e.g. httpx, no web service)
+        self.assertIsNone(_runtime_failure("httpx", "[no output] exit=0"))
+
+    # --- Fix B + C: all-failed run is reported as STALLED, not converged ---
+    def test_all_failed_run_reports_stalled_not_converged(self):
+        from unittest.mock import patch
+        from hannibal.config import RunConfig
+        from hannibal.orchestrator import Orchestrator
+        import hannibal.commands as _commands
+
+        d = tempfile.mkdtemp(prefix="hannibal_stall_")
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        cfg = RunConfig(objective="gain root access on this host",
+                        scope=["10.10.10.0/24"], backend="mock", execute=True,
+                        quiet=True, workdir=d, max_auto_tier=2, max_rounds=6,
+                        db_path=os.path.join(d, "hannibal.sqlite"))
+
+        # every real command "runs" but nmap quits at runtime, producing nothing
+        def _always_quit(spec, execute, timeout, **kw):
+            return ("<nmaprun><runstats><finished exit=\"error\"/></runstats>"
+                    "</nmaprun>\nQUITTING!")
+
+        o = Orchestrator(cfg)
+        with patch.object(_commands, "run", _always_quit):
+            o.run()
+
+        self.assertEqual(o._n_cmd_ok, 0, "no command should have succeeded")
+        self.assertGreater(o._n_cmd_failed, 0, "failures must be counted")
+        self.assertIn("stalled", o.stopped_reason.lower())
+        self.assertIn("inconclusive", o.stopped_reason.lower())
+        self.assertNotIn("converged", o.stopped_reason.lower())
+
+        import json
+        events = [json.loads(l) for l in
+                  open(os.path.join(d, "audit.log"), encoding="utf-8")]
+        kinds = [e["event"] for e in events]
+        self.assertIn("command_failed", kinds)
+        verdict = [e for e in events if e["event"] == "objective_verdict"][-1]
+        self.assertFalse(verdict["data"]["achieved"])
+        self.assertTrue(verdict["data"].get("stalled"))
+        # no false "full port scan complete" note from a failed scan
+        notes = [e for e in events if e["event"] == "finding"
+                 and e["data"].get("kind") == "note"]
+        self.assertFalse(any("portscan" in (n["data"].get("target") or "")
+                             for n in notes),
+                         "a failed -p- scan must not emit a portscan-done note")
+        o.store.close()
+
+    def test_successful_but_empty_run_reports_unreachable(self):
+        # scans SUCCEED but find no open ports -> honest "nothing reachable"
+        # verdict, distinct from both a stall and a finished assessment.
+        from unittest.mock import patch
+        from hannibal.config import RunConfig
+        from hannibal.orchestrator import Orchestrator
+        import hannibal.commands as _commands
+
+        d = tempfile.mkdtemp(prefix="hannibal_empty_")
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        cfg = RunConfig(objective="gain root access on this host",
+                        scope=["10.10.10.0/24"], backend="mock", execute=True,
+                        quiet=True, workdir=d, max_auto_tier=2, max_rounds=6,
+                        db_path=os.path.join(d, "hannibal.sqlite"))
+
+        # a clean nmap run that reports the host up but no open ports
+        def _no_ports(spec, execute, timeout, **kw):
+            return ('<nmaprun><host><status state="up"/></host>'
+                    '<runstats><finished exit="success"/></runstats></nmaprun>')
+
+        o = Orchestrator(cfg)
+        with patch.object(_commands, "run", _no_ports):
+            o.run()
+
+        self.assertGreater(o._n_cmd_ok, 0, "scans should have succeeded")
+        reason = o.stopped_reason.lower()
+        self.assertIn("no live host or open ports", reason)
+        self.assertNotIn("stalled", reason)
+        self.assertNotIn("reconnaissance complete", reason)
+
+        import json
+        events = [json.loads(l) for l in
+                  open(os.path.join(d, "audit.log"), encoding="utf-8")]
+        finds = [e for e in events if e["event"] == "finding"]
+        self.assertFalse(
+            any(f["data"].get("kind") in ("port", "service") for f in finds),
+            "no open ports should have been found")
+        verdict = [e for e in events if e["event"] == "objective_verdict"][-1]
+        self.assertFalse(verdict["data"]["achieved"])
+        self.assertTrue(verdict["data"].get("unreachable"))
+
+    # --- Fix D: transient timeouts are retried, not banned on first hit -----
+    def test_transient_timeout_is_retried_then_succeeds(self):
+        """A command that times out once must NOT be banned for the whole run:
+        it is re-issued and the retry (with a longer budget) succeeds. The
+        first-hit ban made one slow scan fatal and faked a 'stalled' verdict."""
+        from unittest.mock import patch
+        from hannibal.config import RunConfig
+        from hannibal.orchestrator import Orchestrator
+        import hannibal.commands as _commands
+
+        d = tempfile.mkdtemp(prefix="hannibal_retry_")
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        cfg = RunConfig(objective="gain root access on this host",
+                        scope=["10.10.10.0/24"], backend="mock", execute=True,
+                        quiet=True, workdir=d, max_auto_tier=2, max_rounds=8,
+                        db_path=os.path.join(d, "hannibal.sqlite"))
+
+        seen = {}
+
+        def _timeout_then_ok(spec, execute, timeout, **kw):
+            line = spec.as_cmdline()
+            seen[line] = seen.get(line, 0) + 1
+            if seen[line] == 1:            # first attempt of this cmdline times out
+                return f"[timeout] after {timeout}s"
+            return "[no output] exit=0"    # retry succeeds (benign empty result)
+
+        o = Orchestrator(cfg)
+        with patch.object(_commands, "run", _timeout_then_ok):
+            o.run()
+
+        retried = [l for l, c in seen.items() if c >= 2]
+        self.assertTrue(retried,
+                        f"a timed-out command should be re-issued, saw: {seen}")
+        self.assertGreater(o._n_cmd_ok, 0, "a retry should have succeeded")
+        self.assertNotIn("stalled", o.stopped_reason.lower())
+        o.store.close()
+
+    def test_persistent_timeout_exhausts_retries_then_stalls(self):
+        """A command that times out every time is retried a BOUNDED number of
+        times (not banned on the first hit, not retried forever), then the run
+        converges to an honest 'stalled' verdict rather than spinning."""
+        from unittest.mock import patch
+        from hannibal.config import RunConfig
+        from hannibal.orchestrator import Orchestrator, _MAX_CMD_RETRIES
+        import hannibal.commands as _commands
+
+        d = tempfile.mkdtemp(prefix="hannibal_tmo_")
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        cfg = RunConfig(objective="gain root access on this host",
+                        scope=["10.10.10.0/24"], backend="mock", execute=True,
+                        quiet=True, workdir=d, max_auto_tier=2, max_rounds=8,
+                        db_path=os.path.join(d, "hannibal.sqlite"))
+
+        seen = {}
+
+        def _always_timeout(spec, execute, timeout, **kw):
+            line = spec.as_cmdline()
+            seen[line] = seen.get(line, 0) + 1
+            return f"[timeout] after {timeout}s"
+
+        o = Orchestrator(cfg)
+        with patch.object(_commands, "run", _always_timeout):
+            o.run()
+
+        self.assertTrue(seen, "some command should have been attempted")
+        maxc = max(seen.values())
+        self.assertGreaterEqual(maxc, 2,
+                                f"a timed-out command must be retried, saw: {seen}")
+        self.assertLessEqual(maxc, _MAX_CMD_RETRIES + 1,
+                             f"retries must be bounded, saw: {seen}")
+        self.assertEqual(o._n_cmd_ok, 0)
+        self.assertIn("stalled", o.stopped_reason.lower())
+        o.store.close()
