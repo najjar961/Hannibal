@@ -2073,6 +2073,110 @@ class TestLoopReliability(unittest.TestCase):
         self.assertFalse(verdict["data"]["achieved"])
         self.assertTrue(verdict["data"].get("unreachable"))
 
+
+class TestExploitDispatch(unittest.TestCase):
+    """The general service -> exploit dispatch layer: a recon service finding
+    is matched to a registered handler, gated, and turned into a foothold."""
+
+    def _svc(self, host, port, name="bindshell", ver=""):
+        return Finding("service", f"{host}:{port}", f"{name} — {ver}",
+                       {"port": port, "service": name, "version": ver},
+                       parent_target=host)
+
+    def test_handler_selected_by_port(self):
+        from hannibal import exploit
+        hs = exploit.handlers_for("", "", 1524)
+        self.assertTrue(any(h.key == "metasploitable-bindshell" for h in hs))
+        # a different service/port selects nothing
+        self.assertEqual(exploit.handlers_for("ssh", "OpenSSH 8.2", 22), [])
+
+    def test_handler_with_no_signature_never_matches(self):
+        from hannibal import exploit
+        h = exploit.Handler(key="x", title="x", run=lambda ctx: [])
+        self.assertFalse(h.matches("anything", "1.0", 80))
+
+    def test_dispatch_sim_roots_bindshell(self):
+        from hannibal import exploit
+        events = []
+        out = exploit.dispatch(
+            [self._svc("10.0.0.9", 1524)], execute=False,
+            scope_ok=lambda h: True,
+            audit=lambda ev, **kw: events.append((ev, kw)))
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0].kind, "access")
+        self.assertEqual(out[0].data["user"], "root")
+        self.assertEqual(out[0].data["severity"], "critical")
+        self.assertTrue(any(e[0] == "exploit_success" for e in events))
+
+    def test_dispatch_skips_out_of_scope(self):
+        from hannibal import exploit
+        events = []
+        out = exploit.dispatch(
+            [self._svc("10.0.0.9", 1524)], execute=False,
+            scope_ok=lambda h: False,
+            audit=lambda ev, **kw: events.append((ev, kw)))
+        self.assertEqual(out, [])
+        self.assertTrue(any(e[0] == "exploit_skipped" for e in events))
+
+    def test_dispatch_dedupes_repeat_service(self):
+        from hannibal import exploit
+        svc = self._svc("10.0.0.9", 1524)
+        out = exploit.dispatch(
+            [svc, svc], execute=False, scope_ok=lambda h: True,
+            audit=lambda ev, **kw: None)
+        self.assertEqual(len(out), 1, "a repeated service exploits once")
+
+    def test_real_connector_survives_dead_host(self):
+        from hannibal import exploit
+        conn = exploit.make_connector()
+        # a refused connection returns "" rather than raising
+        self.assertEqual(conn("127.0.0.1", 1, "id\n", 0.5), "")
+
+    def test_orchestrator_dispatch_roots_at_attack_tier(self):
+        from hannibal.config import RunConfig
+        from hannibal.orchestrator import Orchestrator
+
+        d = tempfile.mkdtemp(prefix="hannibal_disp_")
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        cfg = RunConfig(objective="gain root access on this host",
+                        scope=["10.10.10.0/24"], backend="mock", execute=False,
+                        quiet=True, workdir=d, max_auto_tier=2,
+                        db_path=os.path.join(d, "hannibal.sqlite"))
+        import json
+        o = Orchestrator(cfg)
+        o.store.add_finding(self._svc("10.10.10.5", 1524))
+        o._finish()                       # closes the store; read results via audit
+        events = [json.loads(l) for l in
+                  open(os.path.join(d, "audit.log"), encoding="utf-8")]
+        kinds = [e["event"] for e in events]
+        succ = [e for e in events if e["event"] == "exploit_success"]
+        self.assertTrue(succ and succ[0]["data"].get("user") == "root",
+                        "the bind shell should yield a root foothold")
+        disp = [e for e in events if e["event"] == "exploit_dispatch"][-1]
+        self.assertGreaterEqual(disp["data"]["rooted"], 1)
+        self.assertIn("root achieved", o.stopped_reason.lower())
+
+    def test_orchestrator_dispatch_held_below_attack_tier(self):
+        from hannibal.config import RunConfig
+        from hannibal.orchestrator import Orchestrator
+        import json
+
+        d = tempfile.mkdtemp(prefix="hannibal_disp_held_")
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        cfg = RunConfig(objective="gain root access on this host",
+                        scope=["10.10.10.0/24"], backend="mock", execute=False,
+                        quiet=True, workdir=d, max_auto_tier=1,  # recon only
+                        db_path=os.path.join(d, "hannibal.sqlite"))
+        o = Orchestrator(cfg)
+        o.store.add_finding(self._svc("10.10.10.5", 1524))
+        o._finish()                       # closes the store; read results via audit
+        events = [json.loads(l) for l in
+                  open(os.path.join(d, "audit.log"), encoding="utf-8")]
+        kinds = [e["event"] for e in events]
+        self.assertIn("exploit_dispatch_held", kinds)
+        self.assertNotIn("exploit_success", kinds)
+        self.assertNotIn("exploit_dispatch", kinds)
+
     # --- Fix D: transient timeouts are retried, not banned on first hit -----
     def test_transient_timeout_is_retried_then_succeeds(self):
         """A command that times out once must NOT be banned for the whole run:
