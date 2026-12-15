@@ -2073,4 +2073,76 @@ class TestLoopReliability(unittest.TestCase):
         self.assertFalse(verdict["data"]["achieved"])
         self.assertTrue(verdict["data"].get("unreachable"))
 
+    # --- Fix D: transient timeouts are retried, not banned on first hit -----
+    def test_transient_timeout_is_retried_then_succeeds(self):
+        """A command that times out once must NOT be banned for the whole run:
+        it is re-issued and the retry (with a longer budget) succeeds. The
+        first-hit ban made one slow scan fatal and faked a 'stalled' verdict."""
+        from unittest.mock import patch
+        from hannibal.config import RunConfig
+        from hannibal.orchestrator import Orchestrator
+        import hannibal.commands as _commands
 
+        d = tempfile.mkdtemp(prefix="hannibal_retry_")
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        cfg = RunConfig(objective="gain root access on this host",
+                        scope=["10.10.10.0/24"], backend="mock", execute=True,
+                        quiet=True, workdir=d, max_auto_tier=2, max_rounds=8,
+                        db_path=os.path.join(d, "hannibal.sqlite"))
+
+        seen = {}
+
+        def _timeout_then_ok(spec, execute, timeout, **kw):
+            line = spec.as_cmdline()
+            seen[line] = seen.get(line, 0) + 1
+            if seen[line] == 1:            # first attempt of this cmdline times out
+                return f"[timeout] after {timeout}s"
+            return "[no output] exit=0"    # retry succeeds (benign empty result)
+
+        o = Orchestrator(cfg)
+        with patch.object(_commands, "run", _timeout_then_ok):
+            o.run()
+
+        retried = [l for l, c in seen.items() if c >= 2]
+        self.assertTrue(retried,
+                        f"a timed-out command should be re-issued, saw: {seen}")
+        self.assertGreater(o._n_cmd_ok, 0, "a retry should have succeeded")
+        self.assertNotIn("stalled", o.stopped_reason.lower())
+        o.store.close()
+
+    def test_persistent_timeout_exhausts_retries_then_stalls(self):
+        """A command that times out every time is retried a BOUNDED number of
+        times (not banned on the first hit, not retried forever), then the run
+        converges to an honest 'stalled' verdict rather than spinning."""
+        from unittest.mock import patch
+        from hannibal.config import RunConfig
+        from hannibal.orchestrator import Orchestrator, _MAX_CMD_RETRIES
+        import hannibal.commands as _commands
+
+        d = tempfile.mkdtemp(prefix="hannibal_tmo_")
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        cfg = RunConfig(objective="gain root access on this host",
+                        scope=["10.10.10.0/24"], backend="mock", execute=True,
+                        quiet=True, workdir=d, max_auto_tier=2, max_rounds=8,
+                        db_path=os.path.join(d, "hannibal.sqlite"))
+
+        seen = {}
+
+        def _always_timeout(spec, execute, timeout, **kw):
+            line = spec.as_cmdline()
+            seen[line] = seen.get(line, 0) + 1
+            return f"[timeout] after {timeout}s"
+
+        o = Orchestrator(cfg)
+        with patch.object(_commands, "run", _always_timeout):
+            o.run()
+
+        self.assertTrue(seen, "some command should have been attempted")
+        maxc = max(seen.values())
+        self.assertGreaterEqual(maxc, 2,
+                                f"a timed-out command must be retried, saw: {seen}")
+        self.assertLessEqual(maxc, _MAX_CMD_RETRIES + 1,
+                             f"retries must be bounded, saw: {seen}")
+        self.assertEqual(o._n_cmd_ok, 0)
+        self.assertIn("stalled", o.stopped_reason.lower())
+        o.store.close()

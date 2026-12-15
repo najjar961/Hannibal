@@ -82,6 +82,17 @@ def _runtime_failure(binary: str, output: str) -> Optional[str]:
     return None
 
 
+_MAX_CMD_RETRIES = 1  # timeout failures: retries before a command is given up
+
+
+def _is_transient(output: str) -> bool:
+    """True if a runtime failure might succeed on retry — a timeout (e.g. a slow
+    full ``-p-`` scan on a WAN/HTB host). Deterministic failures (contradictory
+    flags, a missing tool, a refused sandbox, nmap QUITTING) fail identically on
+    retry, so they are NOT transient and are banned on the first hit."""
+    return (output or "").lstrip().startswith("[timeout]")
+
+
 class Orchestrator:
     def __init__(self, cfg: RunConfig):
         self.cfg = cfg
@@ -146,6 +157,7 @@ class Orchestrator:
         self._failed_cmdlines: set = set()   # cmdlines that errored this run
         self._n_cmd_failed = 0               # commands that failed at runtime
         self._n_cmd_ok = 0                   # commands that ran and produced output
+        self._transient_attempts: dict = {}  # cmdline -> timeout count (retryable)
 
     def _note_inconclusive(self, goal: str) -> None:
         """Record a visible note that a recon phase gave up, so the report is
@@ -272,7 +284,10 @@ class Orchestrator:
                           mode="execute" if self.cfg.execute else "dry-run",
                           **({"auth": profile.name} if profile else {}))
         proxy_addr = self.proxy.address if self.proxy is not None else None
-        output = cmd.run(spec, self.cfg.execute, self.cfg.command_timeout,
+        # a command that already timed out this run is retried with a longer
+        # budget — a slow full -p- scan is the usual culprit (first try = 1x).
+        _timeout = self.cfg.command_timeout * (self._transient_attempts.get(_line, 0) + 1)
+        output = cmd.run(spec, self.cfg.execute, _timeout,
                          sandbox=self.sandbox, auth_profile=profile,
                          avoid=self.auth.avoid_regex(profile) if profile else "",
                          proxy_addr=proxy_addr)
@@ -287,12 +302,28 @@ class Orchestrator:
         fail = _runtime_failure(spec.binary, output) if self.cfg.execute else None
         if fail:
             self._n_cmd_failed += 1
-            self._failed_cmdlines.add(spec.as_cmdline())
+            # Transient failures (a timeout) may succeed on retry — a slow full
+            # -p- scan is the classic case. Deterministic ones (bad flags, a
+            # missing tool, a refused sandbox, nmap QUITTING) fail identically
+            # every time. Permanently ban only the deterministic kind, and a
+            # transient one once it has used up its retries: banning a timeout on
+            # the first hit makes one slow scan fatal and fakes a "stalled" run.
+            transient = _is_transient(output)
+            if transient:
+                self._transient_attempts[_line] = \
+                    self._transient_attempts.get(_line, 0) + 1
+            max_retries = getattr(self.cfg, "max_cmd_retries", _MAX_CMD_RETRIES)
+            exhausted = transient and self._transient_attempts[_line] > max_retries
+            if not transient or exhausted:
+                self._failed_cmdlines.add(_line)
             self.store.finish_task(task.id, "failed", output)
-            self.audit.record("command_failed", task=task.id,
-                              cmd=spec.as_cmdline(), reason=fail)
+            self.audit.record("command_failed", task=task.id, cmd=_line,
+                              reason=fail, transient=transient,
+                              will_retry=transient and not exhausted)
+            _tail = (" — will retry" if transient and not exhausted
+                     else " — retries exhausted" if transient else "")
             self._log(f"  ✗ {spec.binary} {' '.join(spec.targets)} → FAILED "
-                      f"({fail}) — no findings")
+                      f"({fail}){_tail} — no findings")
             return
         self._n_cmd_ok += 1
         self.store.finish_task(task.id, "done", output)
