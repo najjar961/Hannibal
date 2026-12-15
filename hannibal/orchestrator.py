@@ -794,6 +794,39 @@ class Orchestrator:
                     self._log(f"\nSSH foothold: {len(access)} access finding(s), "
                               "no privilege escalation to root")
 
+        # service -> exploit dispatch — attack tier. Turn recon service findings
+        # into concrete footholds through the registered handler set (e.g. an
+        # unauthenticated bind shell). Framework-gated like every other attack
+        # phase: tier-checked, scope-bound, audited, and bounded to registered
+        # handlers — a service banner never yields arbitrary execution.
+        from . import exploit
+        _allf3 = self.store.all_findings()
+        if exploit.handlers_for_any(_allf3):
+            if self.cfg.max_auto_tier < cmd.TIER_ATTACK:
+                self.audit.record("exploit_dispatch_held")
+                self._log("\nservice-exploit dispatch held — attack tier not "
+                          "authorized")
+            else:
+                exploited = exploit.dispatch(
+                    _allf3, execute=self.cfg.execute,
+                    scope_ok=lambda h: self.scope.why_out_of_scope(h) is None,
+                    audit=lambda ev, **kw: self.audit.record(ev, **kw),
+                    timeout=10.0)
+                for f in exploited:
+                    self.store.add_finding(f)
+                    self.notifier.finding(f)
+                rooted = [f for f in exploited
+                          if (f.data or {}).get("user") == "root"]
+                self.audit.record("exploit_dispatch", findings=len(exploited),
+                                  rooted=len(rooted))
+                if rooted:
+                    self._log(f"\nservice-exploit: ROOT on "
+                              f"{rooted[0].data.get('host')} via "
+                              f"{rooted[0].data.get('vector')}")
+                elif exploited:
+                    self._log(f"\nservice-exploit: {len(exploited)} "
+                              "foothold finding(s)")
+
         # did the session survive the run? If not, authenticated coverage is
         # partial — say so instead of letting it look like a clean result
         if self.auth is not None and self.cfg.execute:
