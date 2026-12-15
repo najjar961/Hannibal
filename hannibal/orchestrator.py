@@ -37,6 +37,32 @@ from . import commands as cmd
 from .parse import parse
 
 
+def _runtime_failure(binary: str, output: str) -> Optional[str]:
+    """A tool that ran but failed at runtime, producing no usable output.
+
+    Distinct from an allowlist block (caught earlier) and from a clean empty
+    result (a scan that legitimately found nothing). nmap, for instance, prints
+    ``QUITTING!`` and ``exit="error"`` when handed a self-contradicting flag set
+    (``-sn`` with ``-p-``/``-sV``). Such a result must NOT be marked ``done`` and
+    credited to a phase, or the loop re-issues the identical broken command and
+    then reports a clean convergence it never earned. Returns a short reason, or
+    None if the run looks healthy.
+    """
+    o = output or ""
+    if binary == "nmap":
+        if "QUITTING!" in o:
+            return "nmap quit (contradictory or rejected flags)"
+        if 'exit="error"' in o:
+            return "nmap exited with an error"
+        # nmap always prints run structure (and XML with -oX) even when it finds
+        # nothing; truly empty output means the process failed before producing
+        # any. httpx/whatweb legitimately print nothing for a host with no web
+        # service, so empty is NOT a failure for them.
+        if not o.strip():
+            return "nmap produced no output"
+    return None
+
+
 class Orchestrator:
     def __init__(self, cfg: RunConfig):
         self.cfg = cfg
@@ -95,6 +121,12 @@ class Orchestrator:
         self._resume_state: Optional[dict] = None   # set only by prepare_resume
         self._ckpt: Optional[dict] = None           # last checkpoint written
         self._requeued = 0
+        # loop-reliability tracking: a command that errors at runtime must not be
+        # credited to a phase, re-issued verbatim, or let a no-progress run pass
+        # as a clean convergence.
+        self._failed_cmdlines: set = set()   # cmdlines that errored this run
+        self._n_cmd_failed = 0               # commands that failed at runtime
+        self._n_cmd_ok = 0                   # commands that ran and produced output
 
     def _note_inconclusive(self, goal: str) -> None:
         """Record a visible note that a recon phase gave up, so the report is
@@ -166,6 +198,18 @@ class Orchestrator:
             self._log(f"  ⃠ [blocked] {spec.as_cmdline()} — {verr}")
             return
 
+        # 1b. don't spin on a known-bad command: one identical to a command that
+        # already errored at runtime this run would error again and produce
+        # nothing. Skip it so the loop can't stall re-issuing the same failure.
+        _line = spec.as_cmdline()
+        if _line in self._failed_cmdlines:
+            self.audit.record("command_skipped", task=task.id, cmd=_line,
+                              reason="identical command already failed this run")
+            self.store.finish_task(task.id, "skipped",
+                                   "identical command already failed this run")
+            self._log(f"  ↷ [skipped] {_line} — already failed this run")
+            return
+
         # 2. scope guard
         decision = self.scope.check(spec.targets, spec.args, binary=spec.binary)
         self.audit.record("scope_decision", task=task.id, cmd=spec.as_cmdline(),
@@ -215,6 +259,23 @@ class Orchestrator:
                          proxy_addr=proxy_addr)
         if self.auth is not None:
             output = self.auth.scrub(output)     # secrets never reach the store
+
+        # a command that errored at runtime produced no usable output: record it,
+        # remember it so it isn't re-issued, and return WITHOUT marking it done,
+        # emitting the port-scan-complete note, or parsing findings. Otherwise a
+        # broken scan would both falsely satisfy the coverage floor and let the
+        # run report a convergence it never earned.
+        fail = _runtime_failure(spec.binary, output) if self.cfg.execute else None
+        if fail:
+            self._n_cmd_failed += 1
+            self._failed_cmdlines.add(spec.as_cmdline())
+            self.store.finish_task(task.id, "failed", output)
+            self.audit.record("command_failed", task=task.id,
+                              cmd=spec.as_cmdline(), reason=fail)
+            self._log(f"  ✗ {spec.binary} {' '.join(spec.targets)} → FAILED "
+                      f"({fail}) — no findings")
+            return
+        self._n_cmd_ok += 1
         self.store.finish_task(task.id, "done", output)
 
         # mark a FULL TCP port scan so the coverage floor knows port discovery
@@ -761,7 +822,23 @@ class Orchestrator:
         _got_root = root_achieved(_allv)
         _completeish = self.stopped_reason in (
             "objective complete", "converged — remaining phases inconclusive")
-        if _wants_root and _got_root:
+        # a run where every executed command failed at runtime and none succeeded
+        # learned nothing — it must NOT read as a clean convergence / negative
+        # result. Surfacing this is what lets an operator tell "the target has no
+        # exploitable path" apart from "the loop broke" (e.g. the tool kept
+        # erroring). This takes precedence: nothing was achieved to report.
+        _stalled = (self.cfg.execute and self._n_cmd_ok == 0
+                    and self._n_cmd_failed > 0
+                    and not _got_access and not _got_foothold and not _got_root)
+        if _stalled:
+            self.stopped_reason = (
+                f"stalled — {self._n_cmd_failed} command(s) failed at runtime and "
+                "none succeeded; results INCONCLUSIVE (not a clean negative — the "
+                "loop or the target needs checking)")
+            self.audit.record("objective_verdict", achieved=False, stalled=True,
+                              objective=self.cfg.objective,
+                              reason=self.stopped_reason)
+        elif _wants_root and _got_root:
             # root reached — the objective is met regardless of how the loop ended
             self.stopped_reason = "objective complete — root achieved"
             self.audit.record("objective_verdict", achieved=True,

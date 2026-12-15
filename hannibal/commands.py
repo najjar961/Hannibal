@@ -300,7 +300,27 @@ def parse_args(binary: str, args: List[str]) -> Tuple[List[str], Optional[str]]:
 def validate(spec: CommandSpec) -> Optional[str]:
     """Allowlist + argument-grammar check. Scope is checked separately."""
     _, err = parse_args(spec.binary, spec.args)
-    return err
+    if err:
+        return err
+    # Semantic check: some flag combinations pass the per-flag grammar but are
+    # mutually exclusive, so the tool rejects them at runtime and produces zero
+    # output. nmap quits with "You cannot use -F (fast scan) or -p (explicit
+    # port selection) when not doing a port scan" if -sn (ping/no-port scan) is
+    # mixed with any port-selection or version-detection flag. Such a command
+    # is allowlist-valid but operationally broken: left to run it errors, the
+    # phase yields nothing, and the loop re-issues the identical command until
+    # it gives up — a silent stall. Reject it here so the decompose floor
+    # supplies a working scan instead.
+    if spec.binary == "nmap" and "-sn" in spec.args:
+        portish = [a for a in spec.args
+                   if a in ("-sV", "-p-", "--top-ports")
+                   or a == "-p" or a.startswith("-p") and a != "-Pn" and len(a) > 2
+                   or a.startswith("--top-ports=")]
+        if portish:
+            return (f"nmap -sn (ping/no-port scan) cannot be combined with "
+                    f"port/version flags {portish!r} — nmap refuses this at "
+                    f"runtime")
+    return None
 
 
 # ---------------------------------------------------------------------------

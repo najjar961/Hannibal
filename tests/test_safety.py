@@ -1918,3 +1918,103 @@ class TestRetester(unittest.TestCase):
         # simulate a full remediation: diff against an empty current -> all resolved
         allres = diff_findings(prev, [])
         self.assertTrue(allres and all(i.status == "resolved" for i in allres))
+
+
+class TestLoopReliability(unittest.TestCase):
+    """Regression guards for the silent-stall bug: a self-contradicting nmap
+    command (``-sn`` with ``-p-``/``-sV``) passed validation, errored at runtime,
+    produced nothing, and the loop re-issued it and then reported a clean
+    convergence it never earned. Diagnosed from a live Metasploitable2 run that
+    exited 'converged' with zero findings. Three independent fixes, each guarded
+    here."""
+
+    # --- Fix A: contradictory flags are rejected at validation -------------
+    def test_sn_with_port_flags_rejected(self):
+        for args in (["--open", "-Pn", "-T4", "-p-", "-sV", "-sn"],
+                     ["-sn", "-p-"],
+                     ["-sn", "-sV"],
+                     ["-sn", "-p", "80"],
+                     ["-sn", "--top-ports", "100"]):
+            spec = CommandSpec("nmap", args, ["10.10.10.5"], "x")
+            self.assertIsNotNone(validate(spec),
+                                 f"-sn + port flags must be rejected: {args}")
+
+    def test_legit_nmap_still_valid(self):
+        # a real full scan, a bare ping sweep, and -Pn (not -p) must all pass
+        for args in (["--open", "-Pn", "-T4", "-p-", "-sV"],
+                     ["-sn", "10.10.10.0/24"],
+                     ["-Pn", "-p-", "-sV"]):
+            spec = CommandSpec("nmap", args, ["10.10.10.5"], "x")
+            self.assertIsNone(validate(spec),
+                              f"legitimate nmap wrongly rejected: {args}")
+
+    # --- Fix A2: a vague/unknown goal still decomposes to a real scan ------
+    def test_unknown_goal_decomposes_to_full_scan(self):
+        from hannibal.brain import rule_decompose
+        # the exact phrasing the stalled run's model kept emitting
+        specs = rule_decompose("Enumerate the host 10.10.10.5", [], ["10.10.10.5"])
+        self.assertTrue(specs, "unknown goal produced no commands")
+        joined = " ".join(s.as_cmdline() for s in specs)
+        self.assertIn("-p-", joined,
+                      "unknown goal must escalate to a full port scan, not a "
+                      f"bare liveness check — got: {joined}")
+        self.assertNotIn("-sn", joined)
+
+    # --- Fix B: a runtime failure is detected (not marked 'done') ----------
+    def test_runtime_failure_detector(self):
+        from hannibal.orchestrator import _runtime_failure
+        quitting = ('<nmaprun><runstats><finished exit="error"/></runstats>'
+                    '</nmaprun>\nYou cannot use -F or -p ... QUITTING!')
+        self.assertIsNotNone(_runtime_failure("nmap", quitting))
+        self.assertIsNotNone(_runtime_failure("nmap", ""))            # empty = failed
+        self.assertIsNone(_runtime_failure("nmap",
+                          "Nmap scan report for 10.10.10.5\n80/tcp open http"))
+        # httpx/whatweb legitimately print nothing for a host with no web
+        self.assertIsNone(_runtime_failure("httpx", ""))
+
+    # --- Fix B + C: all-failed run is reported as STALLED, not converged ---
+    def test_all_failed_run_reports_stalled_not_converged(self):
+        from unittest.mock import patch
+        from hannibal.config import RunConfig
+        from hannibal.orchestrator import Orchestrator
+        import hannibal.commands as _commands
+
+        d = tempfile.mkdtemp(prefix="hannibal_stall_")
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        cfg = RunConfig(objective="gain root access on this host",
+                        scope=["10.10.10.0/24"], backend="mock", execute=True,
+                        quiet=True, workdir=d, max_auto_tier=2, max_rounds=6,
+                        db_path=os.path.join(d, "hannibal.sqlite"))
+
+        # every real command "runs" but nmap quits at runtime, producing nothing
+        def _always_quit(spec, execute, timeout, **kw):
+            return ("<nmaprun><runstats><finished exit=\"error\"/></runstats>"
+                    "</nmaprun>\nQUITTING!")
+
+        o = Orchestrator(cfg)
+        with patch.object(_commands, "run", _always_quit):
+            o.run()
+
+        self.assertEqual(o._n_cmd_ok, 0, "no command should have succeeded")
+        self.assertGreater(o._n_cmd_failed, 0, "failures must be counted")
+        self.assertIn("stalled", o.stopped_reason.lower())
+        self.assertIn("inconclusive", o.stopped_reason.lower())
+        self.assertNotIn("converged", o.stopped_reason.lower())
+
+        import json
+        events = [json.loads(l) for l in
+                  open(os.path.join(d, "audit.log"), encoding="utf-8")]
+        kinds = [e["event"] for e in events]
+        self.assertIn("command_failed", kinds)
+        verdict = [e for e in events if e["event"] == "objective_verdict"][-1]
+        self.assertFalse(verdict["data"]["achieved"])
+        self.assertTrue(verdict["data"].get("stalled"))
+        # no false "full port scan complete" note from a failed scan
+        notes = [e for e in events if e["event"] == "finding"
+                 and e["data"].get("kind") == "note"]
+        self.assertFalse(any("portscan" in (n["data"].get("target") or "")
+                             for n in notes),
+                         "a failed -p- scan must not emit a portscan-done note")
+        o.store.close()
+
+
