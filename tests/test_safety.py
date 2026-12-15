@@ -1972,6 +1972,21 @@ class TestLoopReliability(unittest.TestCase):
         # httpx/whatweb legitimately print nothing for a host with no web
         self.assertIsNone(_runtime_failure("httpx", ""))
 
+    def test_generic_run_sentinels_detected(self):
+        # the sentinel strings commands.run() emits for ANY tool must all read
+        # as failures, so a timeout / missing tool / non-zero exit can't be
+        # miscounted as a successful, phase-satisfying command.
+        from hannibal.orchestrator import _runtime_failure
+        self.assertIsNotNone(_runtime_failure("nmap", "[timeout] after 60s"))
+        self.assertIsNotNone(_runtime_failure("nuclei", "[error] boom"))
+        self.assertIsNotNone(
+            _runtime_failure("httpx", "[skipped] httpx not installed on this host"))
+        self.assertIsNotNone(
+            _runtime_failure("katana", "[sandbox-refused] no runtime"))
+        self.assertIsNotNone(_runtime_failure("nmap", "[no output] exit=1"))
+        # a clean exit with no output is legitimate (e.g. httpx, no web service)
+        self.assertIsNone(_runtime_failure("httpx", "[no output] exit=0"))
+
     # --- Fix B + C: all-failed run is reported as STALLED, not converged ---
     def test_all_failed_run_reports_stalled_not_converged(self):
         from unittest.mock import patch
@@ -2016,5 +2031,46 @@ class TestLoopReliability(unittest.TestCase):
                              for n in notes),
                          "a failed -p- scan must not emit a portscan-done note")
         o.store.close()
+
+    def test_successful_but_empty_run_reports_unreachable(self):
+        # scans SUCCEED but find no open ports -> honest "nothing reachable"
+        # verdict, distinct from both a stall and a finished assessment.
+        from unittest.mock import patch
+        from hannibal.config import RunConfig
+        from hannibal.orchestrator import Orchestrator
+        import hannibal.commands as _commands
+
+        d = tempfile.mkdtemp(prefix="hannibal_empty_")
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        cfg = RunConfig(objective="gain root access on this host",
+                        scope=["10.10.10.0/24"], backend="mock", execute=True,
+                        quiet=True, workdir=d, max_auto_tier=2, max_rounds=6,
+                        db_path=os.path.join(d, "hannibal.sqlite"))
+
+        # a clean nmap run that reports the host up but no open ports
+        def _no_ports(spec, execute, timeout, **kw):
+            return ('<nmaprun><host><status state="up"/></host>'
+                    '<runstats><finished exit="success"/></runstats></nmaprun>')
+
+        o = Orchestrator(cfg)
+        with patch.object(_commands, "run", _no_ports):
+            o.run()
+
+        self.assertGreater(o._n_cmd_ok, 0, "scans should have succeeded")
+        reason = o.stopped_reason.lower()
+        self.assertIn("no live host or open ports", reason)
+        self.assertNotIn("stalled", reason)
+        self.assertNotIn("reconnaissance complete", reason)
+
+        import json
+        events = [json.loads(l) for l in
+                  open(os.path.join(d, "audit.log"), encoding="utf-8")]
+        finds = [e for e in events if e["event"] == "finding"]
+        self.assertFalse(
+            any(f["data"].get("kind") in ("port", "service") for f in finds),
+            "no open ports should have been found")
+        verdict = [e for e in events if e["event"] == "objective_verdict"][-1]
+        self.assertFalse(verdict["data"]["achieved"])
+        self.assertTrue(verdict["data"].get("unreachable"))
 
 

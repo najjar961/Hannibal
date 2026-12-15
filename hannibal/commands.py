@@ -312,10 +312,13 @@ def validate(spec: CommandSpec) -> Optional[str]:
     # it gives up — a silent stall. Reject it here so the decompose floor
     # supplies a working scan instead.
     if spec.binary == "nmap" and "-sn" in spec.args:
-        portish = [a for a in spec.args
-                   if a in ("-sV", "-p-", "--top-ports")
-                   or a == "-p" or a.startswith("-p") and a != "-Pn" and len(a) > 2
-                   or a.startswith("--top-ports=")]
+        def _selects_ports(a: str) -> bool:
+            # -sV (version detect), -p-/-p <list>/-p80 (port selection),
+            # --top-ports[=N]. -Pn is capital-P, so it never matches "-p".
+            return (a in ("-sV", "-p-", "--top-ports")
+                    or a == "-p" or a.startswith("-p") and len(a) > 2
+                    or a.startswith("--top-ports="))
+        portish = [a for a in spec.args if _selects_ports(a)]
         if portish:
             return (f"nmap -sn (ping/no-port scan) cannot be combined with "
                     f"port/version flags {portish!r} — nmap refuses this at "

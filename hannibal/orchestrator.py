@@ -41,23 +41,42 @@ def _runtime_failure(binary: str, output: str) -> Optional[str]:
     """A tool that ran but failed at runtime, producing no usable output.
 
     Distinct from an allowlist block (caught earlier) and from a clean empty
-    result (a scan that legitimately found nothing). nmap, for instance, prints
-    ``QUITTING!`` and ``exit="error"`` when handed a self-contradicting flag set
-    (``-sn`` with ``-p-``/``-sV``). Such a result must NOT be marked ``done`` and
-    credited to a phase, or the loop re-issues the identical broken command and
-    then reports a clean convergence it never earned. Returns a short reason, or
-    None if the run looks healthy.
+    result (a scan that legitimately found nothing). Such a result must NOT be
+    marked ``done`` and credited to a phase, or the loop re-issues the command
+    and then reports a clean convergence it never earned. Returns a short
+    reason, or None if the run looks healthy.
+
+    Two layers:
+      * the sentinel strings ``commands.run`` emits for ANY tool when the child
+        process never produced usable output — a timeout, an exception, a tool
+        that isn't installed, a refused sandbox, or a non-zero exit with no
+        output. Missing a tool is the quiet one: without this, an uninstalled
+        httpx/whatweb returns "[skipped] …", counts as a success, and the phase
+        passes having scanned nothing.
+      * tool-specific signatures — nmap prints ``QUITTING!`` / ``exit="error"``
+        for a self-contradicting flag set (``-sn`` with ``-p-``/``-sV``) and,
+        with ``-oX``, always prints structure, so truly empty output means it
+        failed before producing any.
     """
     o = output or ""
+    s = o.lstrip()
+    if s.startswith("[timeout]"):
+        return "command timed out"
+    if s.startswith("[error]"):
+        return "command raised an error"
+    if s.startswith("[skipped]"):              # tool not installed on this host
+        return s[len("[skipped] "):].strip() or "tool not available"
+    if s.startswith("[sandbox-refused]"):
+        return "sandbox refused the command"
+    if s.startswith("[no output] exit="):
+        code = s[len("[no output] exit="):].split(None, 1)[0]
+        if code not in ("0", "0,"):            # exit 0 with no output can be legit
+            return f"command exited non-zero ({code}) with no output"
     if binary == "nmap":
         if "QUITTING!" in o:
             return "nmap quit (contradictory or rejected flags)"
         if 'exit="error"' in o:
             return "nmap exited with an error"
-        # nmap always prints run structure (and XML with -oX) even when it finds
-        # nothing; truly empty output means the process failed before producing
-        # any. httpx/whatweb legitimately print nothing for a host with no web
-        # service, so empty is NOT a failure for them.
         if not o.strip():
             return "nmap produced no output"
     return None
@@ -822,6 +841,12 @@ class Orchestrator:
         _got_root = root_achieved(_allv)
         _completeish = self.stopped_reason in (
             "objective complete", "converged — remaining phases inconclusive")
+        # did recon ever find a reachable service? An open port or an identified
+        # service is the minimum evidence that the target is up and not fully
+        # firewalled. Zero of them after scans that SUCCEEDED means nothing was
+        # reachable — a different outcome from "scanned, found services, but
+        # couldn't get in", and worth saying plainly.
+        _found_ports = any(f.kind in ("port", "service") for f in _allv)
         # a run where every executed command failed at runtime and none succeeded
         # learned nothing — it must NOT read as a clean convergence / negative
         # result. Surfacing this is what lets an operator tell "the target has no
@@ -857,6 +882,20 @@ class Orchestrator:
                                    "(no privilege escalation)")
             self.audit.record("objective_verdict", achieved=False,
                               objective=self.cfg.objective,
+                              reason=self.stopped_reason)
+        elif (self.cfg.execute and _completeish and self._n_cmd_ok > 0
+              and not _found_ports and not _got_access
+              and not _got_foothold and not _got_root):
+            # scans ran and SUCCEEDED, yet not one open port or service turned up.
+            # The target is down, unreachable, or fully filtered — report that
+            # plainly rather than as a finished assessment. This is a distinct
+            # negative from "found services but no way in": there was nothing to
+            # work with in the first place.
+            self.stopped_reason = ("no live host or open ports found — target "
+                                   "may be down, unreachable, or firewalled; "
+                                   "nothing was reachable to assess")
+            self.audit.record("objective_verdict", achieved=False,
+                              unreachable=True, objective=self.cfg.objective,
                               reason=self.stopped_reason)
         elif _completeish and _wants_access and not _got_foothold:
             # no session established. Distinguish "recovered creds but never got
