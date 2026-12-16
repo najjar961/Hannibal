@@ -2208,6 +2208,35 @@ class TestExploitDispatch(unittest.TestCase):
         self.assertGreaterEqual(disp["data"]["rooted"], 1)
         self.assertIn("root achieved", o.stopped_reason.lower())
 
+    def test_attack_phases_skip_when_budget_exhausted(self):
+        # the budget kill-switch must stop the post-loop attack phases too, not
+        # just the round loop. With the command budget already spent, _finish
+        # must skip IDOR/WordPress/SSH/exploit rather than run them anyway.
+        from unittest.mock import patch
+        from hannibal.config import RunConfig
+        from hannibal.orchestrator import Orchestrator
+        import hannibal.exploit as _exploit
+        import json
+
+        d = tempfile.mkdtemp(prefix="hannibal_budget_")
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        cfg = RunConfig(objective="gain root access on this host",
+                        scope=["10.10.10.0/24"], backend="mock", execute=True,
+                        quiet=True, workdir=d, max_auto_tier=2, max_commands=1,
+                        db_path=os.path.join(d, "hannibal.sqlite"))
+        o = Orchestrator(cfg)
+        o.store.add_finding(self._svc("10.10.10.5", 1524))
+        o.budget.add_command()            # spend the 1-command budget
+        with patch.object(_exploit, "make_connector", lambda: self._rootconn()):
+            o._finish()
+        events = [json.loads(l) for l in
+                  open(os.path.join(d, "audit.log"), encoding="utf-8")]
+        kinds = [e["event"] for e in events]
+        self.assertIn("attack_phases_skipped", kinds)
+        self.assertNotIn("exploit_dispatch", kinds)
+        self.assertNotIn("exploit_success", kinds)
+        o.store.close()
+
     def test_orchestrator_dispatch_held_below_attack_tier(self):
         from hannibal.config import RunConfig
         from hannibal.orchestrator import Orchestrator

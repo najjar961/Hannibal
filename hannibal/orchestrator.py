@@ -618,8 +618,35 @@ class Orchestrator:
 
         self._finish()
 
+    def _attacks_blocked(self) -> str:
+        """Why the post-loop attack phases (IDOR, WordPress creds, SSH foothold,
+        exploit dispatch) must not run, or '' if they may. The round loop honours
+        the budget on every step; these phases run AFTER it and must honour the
+        SAME kill-switch -- otherwise a run that already spent its budget could
+        still fire thousands of requests (e.g. a WordPress password spray).
+        Gated on the ceilings that bound real work here: the manual trip,
+        wall-clock time and the command budget, plus a stalled run (no command
+        produced output). The round budget governs the planning loop, not a final
+        exploitation pass, and no LLM tokens are spent here, so neither vetoes."""
+        tripped = self.budget.tripped()
+        if tripped:
+            return tripped
+        st = self.budget.state()
+        if st.elapsed >= self.budget.max_seconds:
+            return f"time budget exhausted (>{self.budget.max_seconds}s)"
+        if st.commands >= self.budget.max_commands:
+            return f"command budget exhausted ({self.budget.max_commands})"
+        if self.cfg.execute and self._n_cmd_ok == 0 and self._n_cmd_failed > 0:
+            return "run stalled -- no command produced output"
+        return ""
+
     def _finish(self) -> None:
         state = self.budget.state()
+
+        _blocked = self._attacks_blocked()
+        if _blocked:
+            self.audit.record("attack_phases_skipped", reason=_blocked)
+            self._log(f"\n⚠ attack phases skipped — {_blocked}")
 
         # access-control (IDOR) test — attack tier. Over the parameterized
         # endpoints the crawl discovered, check whether a sibling object
@@ -635,7 +662,7 @@ class Orchestrator:
         avoid = (self.auth.avoid_regex(self.auth.primary) if self.auth
                  else "|".join(f"(?i:{a})" for a in DEFAULT_AVOID))
         param_eps = drop_avoided(param_eps, avoid)
-        if param_eps:
+        if param_eps and not self._attacks_blocked():
             if self.cfg.max_auto_tier >= cmd.TIER_ATTACK:
                 fetch = (self._authed_fetch(self.auth.primary if self.auth else None)
                          if self.cfg.execute else sim_fetch)
@@ -685,7 +712,7 @@ class Orchestrator:
                                      and (f.data or {}).get("port") in
                                      (80, 443, 8080, 8443, 8000))})
         wp_hosts = [h for h in wp_hosts if h]
-        for host in wp_hosts:
+        for host in (wp_hosts if not self._attacks_blocked() else []):
             if self.cfg.max_auto_tier < cmd.TIER_ATTACK:
                 self.audit.record("cred_attack_held", host=host)
                 self._log(f"\nWordPress credential test held on {host} — "
@@ -753,7 +780,8 @@ class Orchestrator:
         _allf2 = self.store.all_findings()
         _has_ssh = bool(ssh_foothold.ssh_services(_allf2)
                         or ssh_foothold.ssh_candidate_ports(_allf2))
-        if _has_ssh and ssh_foothold.creds_from_findings(_allf2):
+        if (_has_ssh and ssh_foothold.creds_from_findings(_allf2)
+                and not self._attacks_blocked()):
             if self.cfg.max_auto_tier < cmd.TIER_ATTACK:
                 self.audit.record("foothold_held")
                 self._log("\nSSH foothold test held — attack tier not authorized")
@@ -801,7 +829,7 @@ class Orchestrator:
         # handlers — a service banner never yields arbitrary execution.
         from . import exploit
         _allf3 = self.store.all_findings()
-        if exploit.handlers_for_any(_allf3):
+        if exploit.handlers_for_any(_allf3) and not self._attacks_blocked():
             if self.cfg.max_auto_tier < cmd.TIER_ATTACK:
                 self.audit.record("exploit_dispatch_held")
                 self._log("\nservice-exploit dispatch held — attack tier not "
