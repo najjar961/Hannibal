@@ -162,12 +162,27 @@ def lock_owner(workdir: str) -> Optional[int]:
 
 
 def acquire_lock(workdir: str) -> None:
-    owner = lock_owner(workdir)
-    if owner is not None:
-        raise RuntimeError(f"run in {workdir} is still active (pid {owner}); "
-                           "stop it first")
-    with open(os.path.join(workdir, LOCK_NAME), "w", encoding="utf-8") as fh:
-        fh.write(str(os.getpid()))
+    """Claim the run lock. Atomic: O_EXCL means only one process can create the
+    lock file, so two runs started at once can't both pass a check-then-write
+    and corrupt the same workdir (TOCTOU). A lock left by a dead PID (or our own,
+    on resume) is stale and taken over."""
+    path = os.path.join(workdir, LOCK_NAME)
+    me = str(os.getpid())
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except FileExistsError:
+        owner = lock_owner(workdir)
+        if owner is not None:
+            raise RuntimeError(f"run in {workdir} is still active (pid {owner}); "
+                               "stop it first")
+        # stale (dead PID, or our own on resume): take it over atomically
+        tmp = f"{path}.{me}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(me)
+        os.replace(tmp, path)
+    else:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(me)
 
 
 def release_lock(workdir: str) -> None:

@@ -65,6 +65,11 @@ class Budget:
         with self._lock:
             self._tripped = reason
 
+    def tripped(self) -> Optional[str]:
+        """The manual kill-switch reason if trip() was called, else None."""
+        with self._lock:
+            return self._tripped
+
     # -- the gate -----------------------------------------------------------
     def check(self) -> Optional[str]:
         """Return a stop reason, or None if there is budget left."""

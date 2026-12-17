@@ -937,6 +937,7 @@ class TestScopeBypassRegressions(unittest.TestCase):
             ("httpx", ["-u", "http://10.10.10.5:8080/", "-title", "-json"], ["10.10.10.5"]),
             ("whatweb", ["-a", "1", "10.10.10.5"], ["10.10.10.5"]),
             ("whatweb", ["--color=never", "https://lab.local"], ["lab.local"]),
+            ("whatweb", ["--color", "never", "10.10.10.5"], ["10.10.10.5"]),
             ("dig", ["@10.10.10.5", "lab.local", "axfr"], ["10.10.10.5"]),
             ("dig", ["+short", "-t", "MX", "lab.local"], ["lab.local"]),
         ]
@@ -2242,6 +2243,35 @@ class TestExploitDispatch(unittest.TestCase):
         self.assertGreaterEqual(disp["data"]["rooted"], 1)
         self.assertIn("root achieved", o.stopped_reason.lower())
 
+    def test_attack_phases_skip_when_budget_exhausted(self):
+        # the budget kill-switch must stop the post-loop attack phases too, not
+        # just the round loop. With the command budget already spent, _finish
+        # must skip IDOR/WordPress/SSH/exploit rather than run them anyway.
+        from unittest.mock import patch
+        from hannibal.config import RunConfig
+        from hannibal.orchestrator import Orchestrator
+        import hannibal.exploit as _exploit
+        import json
+
+        d = tempfile.mkdtemp(prefix="hannibal_budget_")
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        cfg = RunConfig(objective="gain root access on this host",
+                        scope=["10.10.10.0/24"], backend="mock", execute=True,
+                        quiet=True, workdir=d, max_auto_tier=2, max_commands=1,
+                        db_path=os.path.join(d, "hannibal.sqlite"))
+        o = Orchestrator(cfg)
+        o.store.add_finding(self._svc("10.10.10.5", 1524))
+        o.budget.add_command()            # spend the 1-command budget
+        with patch.object(_exploit, "make_connector", lambda: self._rootconn()):
+            o._finish()
+        events = [json.loads(l) for l in
+                  open(os.path.join(d, "audit.log"), encoding="utf-8")]
+        kinds = [e["event"] for e in events]
+        self.assertIn("attack_phases_skipped", kinds)
+        self.assertNotIn("exploit_dispatch", kinds)
+        self.assertNotIn("exploit_success", kinds)
+        o.store.close()
+
     def test_orchestrator_dispatch_held_below_attack_tier(self):
         from hannibal.config import RunConfig
         from hannibal.orchestrator import Orchestrator
@@ -2335,4 +2365,109 @@ class TestExploitDispatch(unittest.TestCase):
                              f"retries must be bounded, saw: {seen}")
         self.assertEqual(o._n_cmd_ok, 0)
         self.assertIn("stalled", o.stopped_reason.lower())
+        o.store.close()
+
+
+class TestRunLock(unittest.TestCase):
+    """The run lock must be atomic: two simultaneous runs can't both claim the
+    same workdir (that corrupted the shared audit chain). A lock left by a dead
+    PID is treated as stale and taken over."""
+
+    def _tmp(self):
+        import shutil
+        d = tempfile.mkdtemp(prefix="hannibal_lock_")
+        self.addCleanup(shutil.rmtree, d, True)
+        return d
+
+    def test_rejects_live_other_owner(self):
+        from unittest.mock import patch
+        from hannibal import runstate
+        d = self._tmp()
+        with open(os.path.join(d, runstate.LOCK_NAME), "w", encoding="utf-8") as fh:
+            fh.write("999999")
+        with patch.object(runstate, "_pid_alive", lambda pid: True):
+            with self.assertRaises(RuntimeError):
+                runstate.acquire_lock(d)
+
+    def test_takes_over_stale_lock(self):
+        from unittest.mock import patch
+        from hannibal import runstate
+        d = self._tmp()
+        with open(os.path.join(d, runstate.LOCK_NAME), "w", encoding="utf-8") as fh:
+            fh.write("999999")
+        with patch.object(runstate, "_pid_alive", lambda pid: False):
+            runstate.acquire_lock(d)            # stale -> taken over, no raise
+        with open(os.path.join(d, runstate.LOCK_NAME), encoding="utf-8") as fh:
+            self.assertEqual(fh.read().strip(), str(os.getpid()))
+
+    def test_fresh_acquire_writes_our_pid(self):
+        from hannibal import runstate
+        d = self._tmp()
+        runstate.acquire_lock(d)
+        with open(os.path.join(d, runstate.LOCK_NAME), encoding="utf-8") as fh:
+            self.assertEqual(fh.read().strip(), str(os.getpid()))
+        runstate.release_lock(d)
+
+
+class TestModelUnavailable(unittest.TestCase):
+    """A configured model that never produces a usable plan means the brain was
+    effectively absent and the run coasted on rules. That must be surfaced
+    loudly (warning + audit event + finding), not buried in a 0% stat — the
+    silent-fallback failure that made a dead brain look like a healthy run."""
+
+    def test_zero_model_plans_is_surfaced(self):
+        from hannibal.config import RunConfig
+        from hannibal.orchestrator import Orchestrator
+        from hannibal.types import Finding
+        import json
+
+        d = tempfile.mkdtemp(prefix="hannibal_mu_")
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        cfg = RunConfig(objective="map the host", scope=["10.10.10.0/24"],
+                        backend="ollama", model="qwen3:8b", execute=False,
+                        quiet=True, workdir=d,
+                        db_path=os.path.join(d, "hannibal.sqlite"))
+        o = Orchestrator(cfg)
+
+        class _DeadBrain:
+            # every plan/decompose call fell back to rules (model_calls == 0)
+            def stats(self):
+                return {"model": True, "plan_calls": 5, "plan_fallbacks": 5,
+                        "decompose_calls": 3, "decompose_fallbacks": 3,
+                        "decompose_augmented": 0}
+
+        o.brain = _DeadBrain()
+        o._finish()
+        events = [json.loads(l) for l in
+                  open(os.path.join(d, "audit.log"), encoding="utf-8")]
+        kinds = [e["event"] for e in events]
+        self.assertIn("model_unavailable", kinds)
+        mu = [e for e in events if e["event"] == "model_unavailable"]
+        self.assertEqual(mu[0]["data"]["backend"], "ollama")
+        o.store.close()
+
+    def test_healthy_model_run_is_not_flagged(self):
+        from hannibal.config import RunConfig
+        from hannibal.orchestrator import Orchestrator
+        import json
+
+        d = tempfile.mkdtemp(prefix="hannibal_ok_")
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        cfg = RunConfig(objective="map the host", scope=["10.10.10.0/24"],
+                        backend="ollama", model="qwen3:8b", execute=False,
+                        quiet=True, workdir=d,
+                        db_path=os.path.join(d, "hannibal.sqlite"))
+        o = Orchestrator(cfg)
+
+        class _LiveBrain:
+            def stats(self):
+                return {"model": True, "plan_calls": 5, "plan_fallbacks": 0,
+                        "decompose_calls": 3, "decompose_fallbacks": 1,
+                        "decompose_augmented": 0}
+
+        o.brain = _LiveBrain()
+        o._finish()
+        events = [json.loads(l) for l in
+                  open(os.path.join(d, "audit.log"), encoding="utf-8")]
+        self.assertNotIn("model_unavailable", [e["event"] for e in events])
         o.store.close()

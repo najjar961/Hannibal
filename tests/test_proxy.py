@@ -116,6 +116,20 @@ class ProxyScopeTest(unittest.TestCase):
         self.assertEqual(self.proxy.stats()["blocked"], 1)
         self.assertEqual(self.blocks, [(OUT_OF_SCOPE, "http")])
 
+    def test_out_of_scope_host_header_is_blocked(self):
+        # destination in scope, but a mismatched Host header could steer a
+        # vhosted server to out-of-scope content — the Host header is enforced
+        pu = urlsplit(self.proxy.address)
+        conn = http.client.HTTPConnection(pu.hostname, pu.port, timeout=10)
+        conn.request("GET", f"http://127.0.0.1:{self.tport}/x",
+                     headers={"Host": OUT_OF_SCOPE})
+        resp = conn.getresponse()
+        body = resp.read()
+        conn.close()
+        self.assertEqual(resp.status, 403)
+        self.assertIn(b"scope guard", body)
+        self.assertEqual(self.proxy.stats()["blocked"], 1)
+
     def test_runtime_redirect_to_out_of_scope_is_blocked(self):
         # 1. a request to the in-scope host succeeds — and hands back a redirect
         #    to an out-of-scope host. The static guard would approve the command
