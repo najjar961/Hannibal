@@ -2373,3 +2373,67 @@ class TestRunLock(unittest.TestCase):
         with open(os.path.join(d, runstate.LOCK_NAME), encoding="utf-8") as fh:
             self.assertEqual(fh.read().strip(), str(os.getpid()))
         runstate.release_lock(d)
+
+
+class TestModelUnavailable(unittest.TestCase):
+    """A configured model that never produces a usable plan means the brain was
+    effectively absent and the run coasted on rules. That must be surfaced
+    loudly (warning + audit event + finding), not buried in a 0% stat — the
+    silent-fallback failure that made a dead brain look like a healthy run."""
+
+    def test_zero_model_plans_is_surfaced(self):
+        from hannibal.config import RunConfig
+        from hannibal.orchestrator import Orchestrator
+        from hannibal.types import Finding
+        import json
+
+        d = tempfile.mkdtemp(prefix="hannibal_mu_")
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        cfg = RunConfig(objective="map the host", scope=["10.10.10.0/24"],
+                        backend="ollama", model="qwen3:8b", execute=False,
+                        quiet=True, workdir=d,
+                        db_path=os.path.join(d, "hannibal.sqlite"))
+        o = Orchestrator(cfg)
+
+        class _DeadBrain:
+            # every plan/decompose call fell back to rules (model_calls == 0)
+            def stats(self):
+                return {"model": True, "plan_calls": 5, "plan_fallbacks": 5,
+                        "decompose_calls": 3, "decompose_fallbacks": 3,
+                        "decompose_augmented": 0}
+
+        o.brain = _DeadBrain()
+        o._finish()
+        events = [json.loads(l) for l in
+                  open(os.path.join(d, "audit.log"), encoding="utf-8")]
+        kinds = [e["event"] for e in events]
+        self.assertIn("model_unavailable", kinds)
+        mu = [e for e in events if e["event"] == "model_unavailable"]
+        self.assertEqual(mu[0]["data"]["backend"], "ollama")
+        o.store.close()
+
+    def test_healthy_model_run_is_not_flagged(self):
+        from hannibal.config import RunConfig
+        from hannibal.orchestrator import Orchestrator
+        import json
+
+        d = tempfile.mkdtemp(prefix="hannibal_ok_")
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        cfg = RunConfig(objective="map the host", scope=["10.10.10.0/24"],
+                        backend="ollama", model="qwen3:8b", execute=False,
+                        quiet=True, workdir=d,
+                        db_path=os.path.join(d, "hannibal.sqlite"))
+        o = Orchestrator(cfg)
+
+        class _LiveBrain:
+            def stats(self):
+                return {"model": True, "plan_calls": 5, "plan_fallbacks": 0,
+                        "decompose_calls": 3, "decompose_fallbacks": 1,
+                        "decompose_augmented": 0}
+
+        o.brain = _LiveBrain()
+        o._finish()
+        events = [json.loads(l) for l in
+                  open(os.path.join(d, "audit.log"), encoding="utf-8")]
+        self.assertNotIn("model_unavailable", [e["event"] for e in events])
+        o.store.close()

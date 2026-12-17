@@ -1015,6 +1015,24 @@ class Orchestrator:
         from . import autonomy as _autonomy
         _stats = self.brain.stats() if hasattr(self.brain, "stats") else None
         self.autonomy = _autonomy.summarize(_stats)
+        # Loud alarm when the configured model produced ZERO usable plans: the
+        # brain was effectively absent (bad endpoint/key/model name, or output
+        # the parser couldn't use) and the whole run coasted on deterministic
+        # rules. A buried 0% stat lets a dead brain look like a healthy run — so
+        # surface it as a warning, an audit event and a finding, not a footnote.
+        if (self.autonomy and self.autonomy.get("calls", 0) > 0
+                and self.autonomy.get("model_calls", 0) == 0):
+            _mu = (f"model backend '{self.cfg.backend}' ({self.cfg.model}) "
+                   f"produced 0 usable plans in {self.autonomy['calls']} call(s) "
+                   f"— ran on rules only; findings are NOT model-driven. Check "
+                   f"the endpoint, API key and model name.")
+            self.audit.record("model_unavailable", backend=self.cfg.backend,
+                              model=self.cfg.model, calls=self.autonomy["calls"])
+            self.store.add_finding(Finding(
+                "note", "model-unavailable", _mu,
+                {"phase": "planning", "status": "rules_only",
+                 "backend": self.cfg.backend}))
+            self._log(f"\n⚠ {_mu}")
         self.audit.record("run_end", reason=self.stopped_reason,
                           rounds=state.rounds, commands=state.commands,
                           tokens=state.tokens, findings=sum(counts.values()),
