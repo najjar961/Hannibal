@@ -104,6 +104,19 @@ class Transcript:
             return None
 
 
+def _hostname_only(value: str) -> str:
+    """Bare hostname from a Host-header value, dropping any :port and IPv6
+    brackets; '' when empty."""
+    v = (value or "").strip()
+    if not v:
+        return ""
+    if v.startswith("["):
+        return v[1:].split("]", 1)[0]
+    if ":" in v and v.rsplit(":", 1)[1].isdigit():
+        return v.rsplit(":", 1)[0]
+    return v
+
+
 class _ProxyHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -234,6 +247,12 @@ class _ProxyHandler(BaseHTTPRequestHandler):
         if reason is not None:
             self._deny(host, reason, "http")
             return
+        # the destination is in scope, but a mismatched Host header can steer a
+        # vhosted/shared server to out-of-scope content — enforce it too
+        hh = _hostname_only(self.headers.get("Host", ""))
+        if hh and self._ctx.scope_check(hh) is not None:
+            self._deny(hh, f"Host header {hh!r} is out of scope", "http")
+            return
         port = parts.port or 80
         path = parts.path or "/"
         if parts.query:
@@ -335,6 +354,12 @@ class _InterceptHandler(BaseHTTPRequestHandler):
         reason = self._p.scope_check(host)
         if reason is not None:
             self._deny(reason)
+            return
+        # re-check the Host header too: the CONNECT host is authoritative, but a
+        # mismatched Host inside the tunnel could steer a vhost out of scope
+        hh = _hostname_only(self.headers.get("Host", ""))
+        if hh and self._p.scope_check(hh) is not None:
+            self._deny(f"Host header {hh!r} is out of scope")
             return
         path = self.path or "/"
         length = int(self.headers.get("Content-Length", 0) or 0)

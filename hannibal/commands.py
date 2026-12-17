@@ -181,8 +181,7 @@ REGISTRY: Dict[str, AllowedCommand] = {
     "whatweb": AllowedCommand(
         "whatweb", "web technology fingerprinting",
         # --log-json is gone: it takes a file path (arbitrary file write)
-        ArgGrammar(flags={"--color"},
-                   value_flags={"-a": _int_between(1, 4),
+        ArgGrammar(value_flags={"-a": _int_between(1, 4),
                                 "--color": _one_of("never", "always", "auto")}),
     ),
     "dig": AllowedCommand(

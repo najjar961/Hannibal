@@ -937,6 +937,7 @@ class TestScopeBypassRegressions(unittest.TestCase):
             ("httpx", ["-u", "http://10.10.10.5:8080/", "-title", "-json"], ["10.10.10.5"]),
             ("whatweb", ["-a", "1", "10.10.10.5"], ["10.10.10.5"]),
             ("whatweb", ["--color=never", "https://lab.local"], ["lab.local"]),
+            ("whatweb", ["--color", "never", "10.10.10.5"], ["10.10.10.5"]),
             ("dig", ["@10.10.10.5", "lab.local", "axfr"], ["10.10.10.5"]),
             ("dig", ["+short", "-t", "MX", "lab.local"], ["lab.local"]),
         ]
@@ -2331,3 +2332,44 @@ class TestExploitDispatch(unittest.TestCase):
         self.assertEqual(o._n_cmd_ok, 0)
         self.assertIn("stalled", o.stopped_reason.lower())
         o.store.close()
+
+
+class TestRunLock(unittest.TestCase):
+    """The run lock must be atomic: two simultaneous runs can't both claim the
+    same workdir (that corrupted the shared audit chain). A lock left by a dead
+    PID is treated as stale and taken over."""
+
+    def _tmp(self):
+        import shutil
+        d = tempfile.mkdtemp(prefix="hannibal_lock_")
+        self.addCleanup(shutil.rmtree, d, True)
+        return d
+
+    def test_rejects_live_other_owner(self):
+        from unittest.mock import patch
+        from hannibal import runstate
+        d = self._tmp()
+        with open(os.path.join(d, runstate.LOCK_NAME), "w", encoding="utf-8") as fh:
+            fh.write("999999")
+        with patch.object(runstate, "_pid_alive", lambda pid: True):
+            with self.assertRaises(RuntimeError):
+                runstate.acquire_lock(d)
+
+    def test_takes_over_stale_lock(self):
+        from unittest.mock import patch
+        from hannibal import runstate
+        d = self._tmp()
+        with open(os.path.join(d, runstate.LOCK_NAME), "w", encoding="utf-8") as fh:
+            fh.write("999999")
+        with patch.object(runstate, "_pid_alive", lambda pid: False):
+            runstate.acquire_lock(d)            # stale -> taken over, no raise
+        with open(os.path.join(d, runstate.LOCK_NAME), encoding="utf-8") as fh:
+            self.assertEqual(fh.read().strip(), str(os.getpid()))
+
+    def test_fresh_acquire_writes_our_pid(self):
+        from hannibal import runstate
+        d = self._tmp()
+        runstate.acquire_lock(d)
+        with open(os.path.join(d, runstate.LOCK_NAME), encoding="utf-8") as fh:
+            self.assertEqual(fh.read().strip(), str(os.getpid()))
+        runstate.release_lock(d)
